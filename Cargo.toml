@@ -1,0 +1,52 @@
+[package]
+name = "autokey"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.95"
+description = "AutoKey – a lightweight auto typer that types like a real human."
+publish = false
+
+[dependencies]
+# Native GUI (immediate mode, OpenGL). Default features are trimmed to keep the binary small.
+eframe = { version = "0.37", default-features = false, features = [
+    "default_fonts",  # bundled UI font + icon glyphs
+    "system_fonts",   # on-demand fallback to OS fonts for CJK, Arabic, … text
+    "clipboard",      # copy / paste in the text editor
+    "glow",           # OpenGL renderer (small and widely supported)
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Already part of eframe; used directly to run eframe on AutoKey's own event loop (runner.rs).
+winit = { version = "0.30.13", default-features = false }
+log = "0.4"
+global-hotkey = "0.10"
+arboard = { version = "3.6", default-features = false } # already used by eframe for copy/paste
+# System tray icon and its menu.
+tray-icon = { version = "0.27", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+enigo = { version = "0.6", default-features = false }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSResponder", "NSRunningApplication", "NSWindow", "NSWorkspace"] }
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "s"   # optimise for size: ~5 MB on Windows
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
