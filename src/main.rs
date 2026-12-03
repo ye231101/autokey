@@ -41,6 +41,15 @@ fn main() {
         .with_inner_size([1000.0, 740.0])
         .with_min_inner_size([760.0, 540.0])
         .with_drag_and_drop(true);
+    // macOS takes the Dock icon from the app bundle: assets/AutoKey.icns, drawn on Apple's icon
+    // grid so it is as big as the system apps' icons. Given an icon here, eframe would swap it at
+    // startup for icon.png, which fills its whole square and looks too big in the Dock; an empty
+    // icon keeps the bundle's.
+    #[cfg(target_os = "macos")]
+    {
+        viewport = viewport.with_icon(egui::IconData::default());
+    }
+    #[cfg(not(target_os = "macos"))]
     if let Some(icon) = &icon {
         viewport = viewport.with_icon(Arc::clone(icon));
     }
