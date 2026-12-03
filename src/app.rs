@@ -1460,7 +1460,11 @@ impl AutoKeyApp {
             widgets::segmented(
                 ui,
                 &mut self.settings.theme,
-                &[(ThemeMode::System, "System"), (ThemeMode::Light, "Light"), (ThemeMode::Dark, "Dark")],
+                &[
+                    (ThemeMode::System, Some(Icon::Monitor), "System"),
+                    (ThemeMode::Light, Some(Icon::Sun), "Light"),
+                    (ThemeMode::Dark, Some(Icon::Moon), "Dark"),
+                ],
             );
             ui.add_space(6.0);
             ui.label("Accent colour");
@@ -1538,7 +1542,7 @@ impl AutoKeyApp {
                 widgets::segmented(
                     ui,
                     &mut self.settings.key_mode,
-                    &[(KeyMode::Unicode, "Unicode"), (KeyMode::KeyCodes, "Key codes")],
+                    &[(KeyMode::Unicode, None, "Unicode"), (KeyMode::KeyCodes, None, "Key codes")],
                 );
                 widgets::caption(
                     ui,

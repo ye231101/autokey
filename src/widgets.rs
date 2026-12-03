@@ -28,6 +28,12 @@ pub enum Icon {
     Window,
     /// The power symbol (tray menu: Exit).
     Power,
+    /// A screen on a stand (theme: System).
+    Monitor,
+    /// The sun (theme: Light).
+    Sun,
+    /// A crescent moon (theme: Dark).
+    Moon,
 }
 
 pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -100,6 +106,34 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 .collect();
             painter.add(Shape::line(points, stroke));
             painter.line_segment([pos2(c.x, c.y - 0.42 * s), pos2(c.x, c.y - 0.04 * s)], stroke);
+        }
+        Icon::Monitor => {
+            let screen = Rect::from_center_size(pos2(c.x, c.y - 0.1 * s), vec2(0.84 * s, 0.56 * s));
+            painter.rect_stroke(screen, CornerRadius::same(2), stroke, StrokeKind::Middle);
+            let foot = c.y + 0.38 * s;
+            painter.line_segment([pos2(c.x, screen.bottom()), pos2(c.x, foot)], stroke);
+            painter.line_segment([pos2(c.x - 0.2 * s, foot), pos2(c.x + 0.2 * s, foot)], stroke);
+        }
+        Icon::Sun => {
+            // A small circle with eight rays.
+            painter.circle_stroke(c, 0.18 * s, stroke);
+            for i in 0..8 {
+                let ray = Vec2::angled((45.0 * i as f32).to_radians());
+                painter.line_segment([c + 0.32 * s * ray, c + 0.46 * s * ray], stroke);
+            }
+        }
+        Icon::Moon => {
+            // A circle with a bite out of its top right. The bite is a circle through the
+            // crescent's two tips and the big circle's centre.
+            let radius = 0.38 * s;
+            let bite = c + vec2(0.5, -0.5) * radius;
+            let bite_radius = radius * std::f32::consts::FRAC_1_SQRT_2;
+            // Outer edge: from the top tip round the left and the bottom to the right tip.
+            let outer = (0..=24).map(|i| c + radius * Vec2::angled((-90.0 - 270.0 * i as f32 / 24.0).to_radians()));
+            // Inner edge: from the right tip back to the top tip (both already in `outer`).
+            let inner =
+                (1..12).map(|i| bite + bite_radius * Vec2::angled((45.0 + 180.0 * i as f32 / 12.0).to_radians()));
+            painter.add(Shape::closed_line(outer.chain(inner).collect(), stroke));
         }
     }
 }
@@ -477,23 +511,31 @@ pub fn chip(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
 // Segmented control
 // ---------------------------------------------------------------------------------------------
 
-/// A row of mutually exclusive options, stretched to the full width.
-pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> Response {
+/// A row of mutually exclusive options, stretched to the full width. An option can have an
+/// icon before its label.
+pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, Option<Icon>, &str)]) -> Response {
     let c = theme::colors(ui);
     let font = FontId::new(font_size(ui, TextStyle::Button), egui::FontFamily::Proportional);
     let bold = bold_font(ui, TextStyle::Button);
     let pad = 14.0 * scale(ui);
     let inset = 3.0;
-    let height = ui.spacing().interact_size.y + 2.0;
-    let widest =
-        options.iter().map(|(_, label)| layout(ui, label, bold.clone(), f32::INFINITY).size().x).fold(0.0, f32::max);
+    // As tall as a large button.
+    let height = ui.spacing().interact_size.y + 8.0 * scale(ui);
+    let icon_size = font.size.round();
+    let gap = 7.0 * scale(ui);
+    // Room taken by an option's icon and the gap after it.
+    let icon_w = |icon: &Option<Icon>| if icon.is_some() { icon_size + gap } else { 0.0 };
+    let widest = options
+        .iter()
+        .map(|(_, icon, label)| icon_w(icon) + layout(ui, label, bold.clone(), f32::INFINITY).size().x)
+        .fold(0.0, f32::max);
     let natural = (widest + 2.0 * pad) * options.len() as f32 + 2.0 * inset;
     let width = ui.available_width().max(natural);
     let (rect, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let segment_w = (width - 2.0 * inset) / options.len() as f32;
 
     ui.painter().rect_filled(rect, CornerRadius::same(10), c.control);
-    for (i, (option, label)) in options.iter().enumerate() {
+    for (i, (option, icon, label)) in options.iter().enumerate() {
         let seg = Rect::from_min_size(
             pos2(rect.left() + inset + i as f32 * segment_w, rect.top() + inset),
             vec2(segment_w, height - 2.0 * inset),
@@ -518,7 +560,13 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
         }
         let size = font.size;
         let galley = layout(ui, label, font, f32::INFINITY);
-        let pos = text_pos(&galley, seg.center().x - galley.size().x / 2.0, seg.center().y, size);
+        let mut x = seg.center().x - (icon_w(icon) + galley.size().x) / 2.0;
+        if let Some(icon) = *icon {
+            let icon_rect = Rect::from_center_size(pos2(x + icon_size / 2.0, seg.center().y), Vec2::splat(icon_size));
+            paint_icon(ui.painter(), icon_rect, icon, fg);
+            x += icon_size + gap;
+        }
+        let pos = text_pos(&galley, x, seg.center().y, size);
         ui.painter().galley(pos, galley, fg);
     }
     response
