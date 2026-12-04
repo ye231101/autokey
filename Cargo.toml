@@ -1,6 +1,6 @@
 [package]
 name = "autokey"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2024"
 rust-version = "1.95"
 description = "AutoKey – a lightweight auto typer that types like a real human."
