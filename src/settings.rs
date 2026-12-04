@@ -53,10 +53,15 @@ pub struct Settings {
     pub hotkeys_enabled: bool,
     pub start_hotkey: Shortcut,
     pub stop_hotkey: Shortcut,
+    /// Turns `hide_from_capture` on and off; none unless the user picks one.
+    pub hide_hotkey: Option<Shortcut>,
     pub escape_stops: bool,
 
     // Window & privacy
     pub always_on_top: bool,
+    /// Keep AutoKey's windows out of screenshots, screen recordings, screen sharing and remote
+    /// access apps; they still show on this computer's screen.
+    pub hide_from_capture: bool,
     pub remember_text: bool,
     pub text: String,
 }
@@ -79,8 +84,10 @@ impl Default for Settings {
             hotkeys_enabled: true,
             start_hotkey: Shortcut::default_start(),
             stop_hotkey: Shortcut::default_stop(),
+            hide_hotkey: None,
             escape_stops: true,
             always_on_top: false,
+            hide_from_capture: false,
             remember_text: false,
             text: String::new(),
         }
@@ -139,19 +146,29 @@ impl Settings {
                 self.start_hotkey = Shortcut::default_start();
             }
         }
+        if self.hide_hotkey_clashes() {
+            self.hide_hotkey = None;
+        }
         if !self.remember_text {
             self.text.clear();
         }
+    }
+
+    /// Whether the hide hotkey is the same as the start or the stop hotkey.
+    pub fn hide_hotkey_clashes(&self) -> bool {
+        self.hide_hotkey.is_some_and(|hide| hide == self.start_hotkey || hide == self.stop_hotkey)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotkeys::HotkeyKey;
 
     #[test]
     fn settings_round_trip_through_json() {
-        let mut settings = Settings { theme: ThemeMode::Dark, font_size: 18.0, ..Settings::default() };
+        let hide_hotkey = Some(Shortcut { ctrl: true, key: HotkeyKey::F12, ..Shortcut::default_start() });
+        let mut settings = Settings { theme: ThemeMode::Dark, font_size: 18.0, hide_hotkey, ..Settings::default() };
         settings.profile.wpm = 77.0;
         let json = serde_json::to_string(&settings).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
@@ -164,6 +181,21 @@ mod tests {
         assert_eq!(back.theme, ThemeMode::Light);
         assert_eq!(back.font_size, DEFAULT_FONT_SIZE);
         assert_eq!(back.accent, DEFAULT_ACCENT);
+        assert!(!back.hide_from_capture);
+        assert_eq!(back.hide_hotkey, None);
+    }
+
+    #[test]
+    fn a_hide_hotkey_that_clashes_is_dropped() {
+        let mut settings = Settings { hide_hotkey: Some(Shortcut::default_stop()), ..Settings::default() };
+        assert!(settings.hide_hotkey_clashes());
+        settings.sanitize();
+        assert_eq!(settings.hide_hotkey, None);
+
+        let own_key = Some(Shortcut { key: HotkeyKey::F12, ..Shortcut::default_start() });
+        let mut settings = Settings { hide_hotkey: own_key, ..Settings::default() };
+        settings.sanitize();
+        assert_eq!(settings.hide_hotkey, own_key);
     }
 
     #[test]
