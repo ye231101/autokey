@@ -35,6 +35,11 @@
 - **Practical options** – Shift+Enter line breaks for chat apps, skip auto-indentation for
   code editors, Unicode or real key codes (for remote desktops, VMs and games on Windows),
   drag & drop text files, paste from the clipboard, any language and emoji.
+- **Hide from screen sharing** – an option in Settings, or a hotkey you pick for it, keeps AutoKey
+  out of screenshots, screen recordings, screen sharing and remote access apps, while it stays
+  visible on your own screen.
+  Microsoft Remote Desktop still shows it, and on macOS 15.4 and later many screen sharing apps
+  ignore the option.
 - **Small and light** – a single ~5 MB executable, starts instantly and uses no CPU while idle.
 
 ## Download and run

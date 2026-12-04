@@ -506,6 +506,39 @@ pub fn move_own_window_by(title: &str, dx: i32, dy: i32) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Screen capture
+// ---------------------------------------------------------------------------------------------
+
+/// Keeps the window titled `title` out of screenshots, screen recordings, screen sharing and
+/// remote access apps (`hide`), or lets them see it again. Either way the window shows on this
+/// computer's own screen. Returns `true` once the window was found; works on hidden windows.
+///
+/// * **Windows** – `WDA_EXCLUDEFROMCAPTURE`: every capture through the system leaves the window
+///   out (it needs Windows 10 version 2004; older versions show a black box instead). Remote
+///   Desktop is not a capture: it draws the window for the remote user like any other.
+/// * **macOS** – `NSWindowSharingNone`. Since macOS 15.4, apps that capture through
+///   ScreenCaptureKit, as most screen sharing apps do, ignore it.
+#[cfg(windows)]
+pub fn hide_from_capture(title: &str, hide: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE};
+
+    let Some(hwnd) = own_window(title) else { return false };
+    let affinity = if hide { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE };
+    // SAFETY: a plain Win32 call on a top-level window of our own process.
+    unsafe { SetWindowDisplayAffinity(hwnd, affinity) };
+    true
+}
+
+#[cfg(target_os = "macos")]
+pub fn hide_from_capture(title: &str, hide: bool) -> bool {
+    use objc2_app_kit::NSWindowSharingType;
+
+    let Some(window) = own_ns_window(title) else { return false };
+    window.setSharingType(if hide { NSWindowSharingType::None } else { NSWindowSharingType::ReadOnly });
+    true
+}
+
+// ---------------------------------------------------------------------------------------------
 // Permissions
 // ---------------------------------------------------------------------------------------------
 
@@ -614,6 +647,57 @@ mod tests {
         let name = super::windows_app::name(hwnd, pid).expect("no name for the taskbar's app");
         // The friendly description ("Windows Explorer"), not just the program file name.
         assert!(!name.eq_ignore_ascii_case("explorer"), "{name}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_can_be_hidden_from_screen_capture() {
+        use std::ptr::{null, null_mut};
+
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetWindowDisplayAffinity, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+            WDA_NONE, WS_OVERLAPPEDWINDOW,
+        };
+
+        let title = "AutoKey capture test";
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (class, name) = (wide("STATIC"), wide(title));
+        // SAFETY: plain Win32 calls with valid, NUL-terminated input, on a window of this test
+        // that is never shown (nothing appears on screen) and is destroyed at the end.
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                name.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                320,
+                200,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!hwnd.is_null(), "no test window");
+            let affinity = || {
+                let mut affinity = u32::MAX;
+                GetWindowDisplayAffinity(hwnd, &mut affinity);
+                affinity
+            };
+            // Without desktop composition (e.g. on a build server) no window can be hidden.
+            let supported = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
+                && SetWindowDisplayAffinity(hwnd, WDA_NONE) != 0;
+            if supported {
+                assert!(super::hide_from_capture(title, true));
+                assert_eq!(affinity(), WDA_EXCLUDEFROMCAPTURE);
+                assert!(super::hide_from_capture(title, false));
+                assert_eq!(affinity(), WDA_NONE);
+            }
+            DestroyWindow(hwnd);
+        }
+        assert!(!super::hide_from_capture(title, true), "found a window that no longer exists");
     }
 
     #[cfg(windows)]

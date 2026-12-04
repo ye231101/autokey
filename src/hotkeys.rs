@@ -142,6 +142,8 @@ impl Shortcut {
             HotkeyAction::Stop => {
                 vec![plain(HotkeyKey::F10), plain(HotkeyKey::F11), ctrl(HotkeyKey::F9), ctrl(HotkeyKey::F10)]
             }
+            // No default to stand in for: the user picks this one.
+            HotkeyAction::HideFromCapture => Vec::new(),
         }
     }
 
@@ -179,15 +181,11 @@ impl Shortcut {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HotkeyAction {
+    /// Start typing, or pause / resume it.
     StartPause,
     Stop,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Config {
-    enabled: bool,
-    start: Shortcut,
-    stop: Shortcut,
+    /// Turn "Hide from screen sharing" on or off.
+    HideFromCapture,
 }
 
 pub struct Hotkeys {
@@ -195,7 +193,8 @@ pub struct Hotkeys {
     queue: Arc<Mutex<Vec<u32>>>,
     registered: Vec<(HotKey, HotkeyAction)>,
     escape: Option<HotKey>,
-    config: Option<Config>,
+    /// The hotkeys last asked for (see `configure`).
+    config: Option<Vec<(Shortcut, HotkeyAction)>>,
     /// Problem to show in the settings window (e.g. a hotkey taken by another app).
     pub error: Option<String>,
 }
@@ -228,26 +227,22 @@ impl Hotkeys {
         self.manager.is_some()
     }
 
-    /// Registers the configured hotkeys (does nothing if the configuration is unchanged).
-    /// Returns the actions whose hotkey could not be registered.
-    pub fn configure(&mut self, enabled: bool, start: Shortcut, stop: Shortcut) -> Vec<HotkeyAction> {
-        let config = Config { enabled, start, stop };
-        if self.config == Some(config) {
+    /// Registers `hotkeys`, which must all differ, in place of the current ones (does nothing
+    /// if they are unchanged). Returns the actions whose hotkey could not be registered.
+    pub fn configure(&mut self, hotkeys: &[(Shortcut, HotkeyAction)]) -> Vec<HotkeyAction> {
+        if self.config.as_deref() == Some(hotkeys) {
             return Vec::new();
         }
-        self.config = Some(config);
+        self.config = Some(hotkeys.to_vec());
         let Some(manager) = &self.manager else { return Vec::new() };
 
         for (hotkey, _) in self.registered.drain(..) {
             let _ = manager.unregister(hotkey);
         }
         self.error = None;
-        if !enabled {
-            return Vec::new();
-        }
         let mut failed = Vec::new();
         let mut labels = Vec::new();
-        for (shortcut, action) in [(start, HotkeyAction::StartPause), (stop, HotkeyAction::Stop)] {
+        for &(shortcut, action) in hotkeys {
             let hotkey = shortcut.to_hotkey();
             match manager.register(hotkey) {
                 Ok(()) => self.registered.push((hotkey, action)),
@@ -258,8 +253,9 @@ impl Hotkeys {
             }
         }
         if !labels.is_empty() {
+            let it = if labels.len() == 1 { "it" } else { "them" };
             self.error = Some(format!(
-                "Could not register {} – another app already uses it. Pick a different key.",
+                "Could not register {} – another app already uses {it}. Pick a different key.",
                 labels.join(" and ")
             ));
         }

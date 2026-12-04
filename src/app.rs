@@ -136,6 +136,8 @@ pub struct AutoKeyApp {
     accessibility_checked: Instant,
     /// Keyboard focus of the main window, the settings window, the status panel and the tray menu.
     focus: [bool; 4],
+    /// Which of those windows are hidden from screen capture (see `protect_window`).
+    capture_hidden: [bool; 4],
     panel: StatusPanel,
     tray: Tray,
     /// "Exit" was chosen: let the window close for real.
@@ -197,6 +199,7 @@ impl AutoKeyApp {
             accessibility_ok: platform::accessibility_trusted(),
             accessibility_checked: Instant::now(),
             focus: [false; 4],
+            capture_hidden: [false; 4],
             panel: StatusPanel::default(),
             tray,
             quitting: false,
@@ -327,9 +330,11 @@ impl AutoKeyApp {
             builder = builder.with_icon(Arc::clone(icon));
         }
 
+        let (builder, opens) = self.capture_safe(ctx, tray_menu_viewport(), builder);
         let mut choice = None;
         let mut close = false;
         ctx.show_viewport_immediate(tray_menu_viewport(), builder, |ui, _class| {
+            self.protect_window(ui.ctx(), 3, TRAY_MENU_TITLE, opens);
             let focused = ui.input(|i| i.viewport().focused);
             self.focus[3] = focused == Some(true);
             if focused == Some(true) {
@@ -512,35 +517,40 @@ impl AutoKeyApp {
                     self.engine.stop();
                 }
             }
+            HotkeyAction::HideFromCapture => {
+                self.settings.hide_from_capture = !self.settings.hide_from_capture;
+                // Said only while screen sharing can't see AutoKey (see `logic`).
+                if self.settings.hide_from_capture {
+                    let key = self.settings.hide_hotkey.map(|key| key.label()).unwrap_or_default();
+                    self.show_notice(format!("{HIDDEN_NOTICE} Press {key} again to turn this off."));
+                }
+            }
         }
     }
 
     /// If a default hotkey is already used by another app, switches to a free alternative.
     /// Hotkeys the user picked themselves are left alone.
     fn replace_taken_default_hotkey(&mut self, action: HotkeyAction) {
-        let (current, other, default) = match action {
-            HotkeyAction::StartPause => {
-                (self.settings.start_hotkey, self.settings.stop_hotkey, Shortcut::default_start())
-            }
-            HotkeyAction::Stop => (self.settings.stop_hotkey, self.settings.start_hotkey, Shortcut::default_stop()),
+        let (start, stop, hide) = (self.settings.start_hotkey, self.settings.stop_hotkey, self.settings.hide_hotkey);
+        let (current, other, default, what) = match action {
+            HotkeyAction::StartPause => (start, stop, Shortcut::default_start(), "start / pause"),
+            HotkeyAction::Stop => (stop, start, Shortcut::default_stop(), "stop"),
+            HotkeyAction::HideFromCapture => return, // no default: the user picked it
         };
         if current != default {
             return;
         }
-        let Some(free) = Shortcut::fallbacks(action).into_iter().find(|s| *s != other && self.hotkeys.is_free(*s))
+        let Some(free) = Shortcut::fallbacks(action)
+            .into_iter()
+            .find(|s| *s != other && Some(*s) != hide && self.hotkeys.is_free(*s))
         else {
             return;
         };
-        let what = match action {
-            HotkeyAction::StartPause => {
-                self.settings.start_hotkey = free;
-                "start / pause"
-            }
-            HotkeyAction::Stop => {
-                self.settings.stop_hotkey = free;
-                "stop"
-            }
-        };
+        if action == HotkeyAction::StartPause {
+            self.settings.start_hotkey = free;
+        } else {
+            self.settings.stop_hotkey = free;
+        }
         self.show_notice(format!(
             "{} is already used by another app, so AutoKey uses {} to {what}. You can change it in Settings.",
             current.label(),
@@ -593,6 +603,33 @@ impl AutoKeyApp {
             let level = if self.settings.always_on_top { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal };
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::WindowLevel(level));
             self.window_level = Some(self.settings.always_on_top);
+        }
+    }
+
+    /// Before a child window (settings, status panel, tray menu) is drawn: whether it opens in
+    /// this frame, and its builder. With "Hide from screen sharing" on, a new window opens hidden
+    /// on Windows, as it can only be hidden from screen capture once it exists; `protect_window`
+    /// then shows it.
+    fn capture_safe(&self, ctx: &egui::Context, id: ViewportId, builder: ViewportBuilder) -> (ViewportBuilder, bool) {
+        let opens = !ctx.embed_viewports() && !ctx.input(|i| i.raw.viewports.contains_key(&id));
+        let builder =
+            if opens && opens_hidden(self.settings.hide_from_capture) { builder.with_visible(false) } else { builder };
+        (builder, opens)
+    }
+
+    /// Hides the window titled `title` (`slot` in `capture_hidden`) from screen capture, or
+    /// shows it again, as "Hide from screen sharing" says. Called in every frame of the window;
+    /// `opens`: the window was created in this frame (see `capture_safe`).
+    fn protect_window(&mut self, ctx: &egui::Context, slot: usize, title: &str, opens: bool) {
+        let hide = self.settings.hide_from_capture;
+        if opens {
+            self.capture_hidden[slot] = false; // new windows start out visible to screen capture
+        }
+        if self.capture_hidden[slot] != hide && platform::hide_from_capture(title, hide) {
+            self.capture_hidden[slot] = hide;
+        }
+        if opens && opens_hidden(hide) {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         }
     }
 
@@ -1204,7 +1241,9 @@ impl AutoKeyApp {
         if let Some(icon) = &self.icon {
             builder = builder.with_icon(Arc::clone(icon));
         }
+        let (builder, opens) = self.capture_safe(ctx, panel_viewport(), builder);
         ctx.show_viewport_immediate(panel_viewport(), builder, |ui, _class| {
+            self.protect_window(ui.ctx(), 2, PANEL_TITLE, opens);
             self.focus[2] = ui.input(|i| i.viewport().focused.unwrap_or(false));
             if self.panel.moved_by_user
                 && let Some(rect) = ui.input(|i| i.viewport().outer_rect)
@@ -1411,7 +1450,7 @@ impl AutoKeyApp {
             }
         };
         let mut builder = ViewportBuilder::default()
-            .with_title("AutoKey Settings")
+            .with_title(SETTINGS_TITLE)
             .with_inner_size(size)
             .with_min_inner_size(SETTINGS_MIN_SIZE);
         if let Some(position) = position {
@@ -1423,8 +1462,10 @@ impl AutoKeyApp {
         if self.settings.always_on_top {
             builder = builder.with_always_on_top();
         }
+        let (builder, opens) = self.capture_safe(ctx, settings_viewport(), builder);
         let mut close = false;
         ctx.show_viewport_immediate(settings_viewport(), builder, |ui, class| {
+            self.protect_window(ui.ctx(), 1, SETTINGS_TITLE, opens);
             if ui.input(|i| i.viewport().close_requested()) {
                 close = true;
             }
@@ -1578,10 +1619,18 @@ impl AutoKeyApp {
                     Some("Esc is only captured while AutoKey is typing"),
                     &mut self.settings.escape_stops,
                 );
+                optional_shortcut_editor(
+                    ui,
+                    "Hide from screen sharing on / off",
+                    "hide-hotkey",
+                    &mut self.settings.hide_hotkey,
+                );
             });
             if self.settings.hotkeys_enabled {
                 if self.settings.start_hotkey == self.settings.stop_hotkey {
                     widgets::banner(ui, Tone::Warning, "Start and Stop need different hotkeys.", None);
+                } else if self.settings.hide_hotkey_clashes() {
+                    widgets::banner(ui, Tone::Warning, "Hiding from screen sharing needs a hotkey of its own.", None);
                 } else if let Some(err) = &self.hotkeys.error {
                     widgets::banner(ui, Tone::Warning, err, None);
                 }
@@ -1592,6 +1641,12 @@ impl AutoKeyApp {
         widgets::card(ui, |ui| {
             widgets::card_title(ui, "Window & privacy");
             widgets::toggle_row(ui, "Keep AutoKey on top", None, &mut self.settings.always_on_top);
+            widgets::toggle_row(
+                ui,
+                "Hide from screen sharing",
+                Some(HIDE_FROM_CAPTURE_HINT),
+                &mut self.settings.hide_from_capture,
+            );
             widgets::toggle_row(
                 ui,
                 "Remember text between sessions",
@@ -1645,12 +1700,7 @@ impl eframe::App for AutoKeyApp {
         }
         self.engine.set_app_focused(self.focus.contains(&true));
 
-        let failed = self.hotkeys.configure(
-            self.settings.hotkeys_enabled && self.settings.start_hotkey != self.settings.stop_hotkey,
-            self.settings.start_hotkey,
-            self.settings.stop_hotkey,
-        );
-        for action in failed {
+        for action in self.hotkeys.configure(&wanted_hotkeys(&self.settings)) {
             self.replace_taken_default_hotkey(action);
         }
         let phase = self.engine.phase();
@@ -1662,6 +1712,15 @@ impl eframe::App for AutoKeyApp {
         for action in self.hotkeys.poll() {
             self.on_hotkey(ctx, action);
         }
+        // After the hotkeys, which may have just turned it on, so this frame is hidden already.
+        // eframe shows the main window after its first frame: it is hidden before it appears.
+        // Once screen sharing can see AutoKey again, the message about hiding goes away.
+        if !self.settings.hide_from_capture
+            && self.notice.as_ref().is_some_and(|(text, _)| text.starts_with(HIDDEN_NOTICE))
+        {
+            self.notice = None;
+        }
+        self.protect_window(ctx, 0, crate::NAME_AND_VERSION, false);
         let phase = self.engine.phase();
         if phase != self.last_phase {
             self.on_phase_change(ctx, phase);
@@ -1913,8 +1972,29 @@ fn default_panel_position(monitor: egui::Rect, size: egui::Vec2) -> egui::Pos2 {
 const SETTINGS_SIZE: egui::Vec2 = egui::vec2(520.0, 680.0);
 const SETTINGS_MIN_SIZE: egui::Vec2 = egui::vec2(420.0, 380.0);
 
+/// Window title of the settings window (also used to find its native window).
+const SETTINGS_TITLE: &str = "AutoKey Settings";
+
 fn settings_viewport() -> ViewportId {
     ViewportId::from_hash_of("autokey-settings")
+}
+
+/// Start of the message shown when the hotkey turns "Hide from screen sharing" on.
+const HIDDEN_NOTICE: &str = "AutoKey is hidden from screen sharing now.";
+
+/// What "Hide from screen sharing" does (see `platform::hide_from_capture`).
+#[cfg(windows)]
+const HIDE_FROM_CAPTURE_HINT: &str =
+    "Keeps AutoKey out of screenshots, recordings and remote access apps, except Remote Desktop";
+#[cfg(target_os = "macos")]
+const HIDE_FROM_CAPTURE_HINT: &str =
+    "Keeps AutoKey out of screenshots and recordings, but many apps ignore this since macOS 15.4";
+
+/// Whether child windows open hidden until they are hidden from screen capture (see
+/// `AutoKeyApp::capture_safe`). Only on Windows: on macOS, showing a window later would make
+/// it the key window, which the status panel must never be.
+fn opens_hidden(hide_from_capture: bool) -> bool {
+    cfg!(windows) && hide_from_capture
 }
 
 /// Size and position that centre the settings window on the main window.
@@ -1948,17 +2028,58 @@ fn shortcut_editor(ui: &mut egui::Ui, label: &str, id: &str, shortcut: &mut Shor
     ui.add_space(2.0);
     ui.label(label);
     ui.horizontal_wrapped(|ui| {
-        widgets::chip(ui, &mut shortcut.ctrl, CTRL_LABEL);
-        widgets::chip(ui, &mut shortcut.alt, ALT_LABEL);
-        widgets::chip(ui, &mut shortcut.shift, "Shift");
-        widgets::chip(ui, &mut shortcut.meta, META_LABEL);
-        ui.label("+");
+        modifier_chips(ui, shortcut);
         ComboBox::from_id_salt(id).selected_text(shortcut.key.label()).width(110.0).show_ui(ui, |ui| {
             for key in HotkeyKey::ALL {
                 ui.selectable_value(&mut shortcut.key, key, key.label());
             }
         });
     });
+}
+
+/// Editor for a global hotkey that may be left unset: its key can be "None".
+fn optional_shortcut_editor(ui: &mut egui::Ui, label: &str, id: &str, shortcut: &mut Option<Shortcut>) {
+    ui.add_space(2.0);
+    ui.label(label);
+    ui.horizontal_wrapped(|ui| {
+        // Without a key, the modifiers are off and wait for one.
+        let none = Shortcut { ctrl: false, alt: false, shift: false, meta: false, ..Shortcut::default() };
+        let mut edited = shortcut.unwrap_or(none);
+        ui.add_enabled_ui(shortcut.is_some(), |ui| modifier_chips(ui, &mut edited));
+        let mut key = shortcut.map(|shortcut| shortcut.key);
+        ComboBox::from_id_salt(id).selected_text(key.map_or("None", HotkeyKey::label)).width(110.0).show_ui(ui, |ui| {
+            ui.selectable_value(&mut key, None, "None");
+            for choice in HotkeyKey::ALL {
+                ui.selectable_value(&mut key, Some(choice), choice.label());
+            }
+        });
+        *shortcut = key.map(|key| Shortcut { key, ..edited });
+    });
+}
+
+/// The modifier toggles of a hotkey editor, and the "+" before its key.
+fn modifier_chips(ui: &mut egui::Ui, shortcut: &mut Shortcut) {
+    widgets::chip(ui, &mut shortcut.ctrl, CTRL_LABEL);
+    widgets::chip(ui, &mut shortcut.alt, ALT_LABEL);
+    widgets::chip(ui, &mut shortcut.shift, "Shift");
+    widgets::chip(ui, &mut shortcut.meta, META_LABEL);
+    ui.label("+");
+}
+
+/// The global hotkeys to register: none while they are off, and none that clash.
+fn wanted_hotkeys(settings: &Settings) -> Vec<(Shortcut, HotkeyAction)> {
+    let (start, stop) = (settings.start_hotkey, settings.stop_hotkey);
+    let mut hotkeys = Vec::new();
+    if !settings.hotkeys_enabled {
+        return hotkeys;
+    }
+    if start != stop {
+        hotkeys.extend([(start, HotkeyAction::StartPause), (stop, HotkeyAction::Stop)]);
+    }
+    if let Some(hide) = settings.hide_hotkey.filter(|_| !settings.hide_hotkey_clashes()) {
+        hotkeys.push((hide, HotkeyAction::HideFromCapture));
+    }
+    hotkeys
 }
 
 fn phase_badge(phase: Phase, c: &Colors) -> (&'static str, Color32) {
@@ -2007,8 +2128,31 @@ fn group_digits(n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{SETTINGS_SIZE, centered_geometry, group_digits};
+    use super::{SETTINGS_SIZE, centered_geometry, group_digits, wanted_hotkeys};
+    use crate::hotkeys::{HotkeyAction, HotkeyKey, Shortcut};
+    use crate::settings::Settings;
     use eframe::egui::{Rect, pos2, vec2};
+
+    #[test]
+    fn only_hotkeys_that_are_on_and_distinct_are_registered() {
+        use HotkeyAction::{HideFromCapture, StartPause, Stop};
+        let actions = |settings: &Settings| wanted_hotkeys(settings).into_iter().map(|(_, a)| a).collect::<Vec<_>>();
+        let own_key = Shortcut { key: HotkeyKey::F12, ..Shortcut::default_start() };
+
+        let mut settings = Settings::default();
+        assert_eq!(actions(&settings), [StartPause, Stop]);
+        settings.hide_hotkey = Some(own_key);
+        assert_eq!(actions(&settings), [StartPause, Stop, HideFromCapture]);
+        // A hide hotkey that is also Stop is left out; Start and Stop still work.
+        settings.hide_hotkey = Some(settings.stop_hotkey);
+        assert_eq!(actions(&settings), [StartPause, Stop]);
+        // Start and Stop on one key turn both off; the hide hotkey still works.
+        settings.hide_hotkey = Some(own_key);
+        settings.stop_hotkey = settings.start_hotkey;
+        assert_eq!(actions(&settings), [HideFromCapture]);
+        settings.hotkeys_enabled = false;
+        assert!(actions(&settings).is_empty());
+    }
 
     #[test]
     fn digits_are_grouped() {
