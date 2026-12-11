@@ -30,6 +30,9 @@ pub struct KeyOptions {
     pub shift_enter: bool,
 }
 
+/// Small pause between a modifier and the key it modifies, like a real finger.
+const MODIFIER_LEAD: Duration = Duration::from_millis(18);
+
 fn sleep(d: Duration) {
     if !d.is_zero() {
         std::thread::sleep(d);
@@ -49,16 +52,14 @@ mod windows {
     use std::time::Duration;
 
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyExW, SendInput, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_MENU,
-        VK_RETURN, VK_SHIFT, VK_TAB, VkKeyScanExW,
+        GetKeyState, GetKeyboardLayout, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+        KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyExW, SendInput, VK_BACK, VK_CAPITAL,
+        VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
+        VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, VkKeyScanExW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-    use super::{Action, KeyMode, KeyOptions, sleep};
-
-    /// Small pause between a modifier and the key it modifies, like a real finger.
-    const MODIFIER_LEAD: Duration = Duration::from_millis(18);
+    use super::{Action, KeyMode, KeyOptions, MODIFIER_LEAD, sleep};
 
     /// Marks AutoKey's synthetic input (`dwExtraInfo`), so tools and tests can recognise it.
     pub const INPUT_MARKER: usize = 0x4155_544F; // "AUTO"
@@ -103,12 +104,120 @@ mod windows {
         unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC, layout) as u16 }
     }
 
+    /// The arrows and the keys above them are "extended" keys. Without the flag Windows takes
+    /// them for the number pad's keys, and with Num Lock on Shift+Home then does not select.
+    fn extended(vk: u16) -> u32 {
+        match vk {
+            VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT | VK_INSERT | VK_DELETE => {
+                KEYEVENTF_EXTENDEDKEY
+            }
+            _ => 0,
+        }
+    }
+
     fn key_down(vk: u16, layout: HKL) -> INPUT {
-        input(vk, scan_code(vk, layout), 0)
+        input(vk, scan_code(vk, layout), extended(vk))
     }
 
     fn key_up(vk: u16, layout: HKL) -> INPUT {
-        input(vk, scan_code(vk, layout), KEYEVENTF_KEYUP)
+        input(vk, scan_code(vk, layout), extended(vk) | KEYEVENTF_KEYUP)
+    }
+
+    /// The keyboard layout of the target window, looked up once and only when a keystroke needs
+    /// it (Unicode characters do not).
+    struct Layout(Option<HKL>);
+
+    impl Layout {
+        fn get(&mut self) -> HKL {
+            *self.0.get_or_insert_with(target_layout)
+        }
+    }
+
+    /// The input events of one keystroke.
+    struct Keystroke {
+        modifiers_down: Vec<INPUT>,
+        down: Vec<INPUT>,
+        up: Vec<INPUT>,
+        modifiers_up: Vec<INPUT>,
+    }
+
+    impl Keystroke {
+        /// A character as Unicode input (VK_PACKET), independent of the keyboard layout.
+        fn unicode(c: char) -> Self {
+            let mut buf = [0u16; 2];
+            let units = c.encode_utf16(&mut buf);
+            Self {
+                modifiers_down: Vec::new(),
+                down: units.iter().map(|&u| input(0, u, KEYEVENTF_UNICODE)).collect(),
+                up: units.iter().map(|&u| input(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)).collect(),
+                modifiers_up: Vec::new(),
+            }
+        }
+
+        /// A character as the keys that type it on the target's keyboard layout.
+        fn key_code(c: char, layout: &mut Layout) -> Self {
+            let mut buf = [0u16; 2];
+            let units = c.encode_utf16(&mut buf);
+            if units.len() != 1 {
+                return Self::unicode(c);
+            }
+            // SAFETY: VkKeyScanExW has no memory-safety preconditions.
+            let scan = unsafe { VkKeyScanExW(units[0], layout.get()) };
+            if scan == -1 {
+                return Self::unicode(c); // not on this keyboard layout
+            }
+            let vk = (scan as u16) & 0xFF;
+            let modifiers = ((scan as u16) >> 8) & 0xFF;
+            if modifiers & !0b111 != 0 {
+                return Self::unicode(c); // needs exotic modifiers (Kana, …)
+            }
+            let mut shift = modifiers & 1 != 0;
+            let ctrl = modifiers & 2 != 0;
+            let alt = modifiers & 4 != 0;
+            // Caps Lock inverts Shift for letters.
+            // SAFETY: GetKeyState has no memory-safety preconditions.
+            let caps_lock = unsafe { GetKeyState(i32::from(VK_CAPITAL)) } & 1 != 0;
+            if caps_lock && (u16::from(b'A')..=u16::from(b'Z')).contains(&vk) {
+                shift = !shift;
+            }
+            Self::virtual_key(vk, shift, ctrl, alt, layout)
+        }
+
+        fn virtual_key(vk: u16, shift: bool, ctrl: bool, alt: bool, layout: &mut Layout) -> Self {
+            let layout = layout.get();
+            let modifiers: Vec<u16> = [(ctrl, VK_CONTROL), (alt, VK_MENU), (shift, VK_SHIFT)]
+                .into_iter()
+                .filter_map(|(on, key)| on.then_some(key))
+                .collect();
+            Self {
+                modifiers_down: modifiers.iter().map(|&m| key_down(m, layout)).collect(),
+                down: vec![key_down(vk, layout)],
+                up: vec![key_up(vk, layout)],
+                modifiers_up: modifiers.iter().rev().map(|&m| key_up(m, layout)).collect(),
+            }
+        }
+
+        /// Presses the keystroke like a finger: modifiers a moment before the key, the key held
+        /// down for `hold`.
+        fn press(&self, hold: Duration) -> Result<(), String> {
+            if !self.modifiers_down.is_empty() {
+                send(&self.modifiers_down)?;
+                sleep(MODIFIER_LEAD);
+            }
+            send(&self.down)?;
+            sleep(hold);
+            let result = send(&self.up);
+            if !self.modifiers_up.is_empty() {
+                sleep(MODIFIER_LEAD);
+                send(&self.modifiers_up)?;
+            }
+            result
+        }
+
+        /// All its events in order, without pauses.
+        fn events(self) -> impl Iterator<Item = INPUT> {
+            self.modifiers_down.into_iter().chain(self.down).chain(self.up).chain(self.modifiers_up)
+        }
     }
 
     impl Keyboard {
@@ -117,79 +226,35 @@ mod windows {
         }
 
         pub fn perform(&mut self, action: Action, hold: Duration) -> Result<(), String> {
+            self.keystroke(action, &mut Layout(None)).press(hold)
+        }
+
+        /// Sends the keystrokes of `actions` in a single `SendInput` call, so that they reach
+        /// the target window together and it applies them all before it redraws.
+        pub fn burst(&mut self, actions: &[Action]) -> Result<(), String> {
+            let mut layout = Layout(None);
+            let events: Vec<INPUT> = actions.iter().flat_map(|&a| self.keystroke(a, &mut layout).events()).collect();
+            send(&events)
+        }
+
+        fn keystroke(&self, action: Action, layout: &mut Layout) -> Keystroke {
+            let plain = |vk, layout: &mut Layout| Keystroke::virtual_key(vk, false, false, false, layout);
+            let shifted = |vk, layout: &mut Layout| Keystroke::virtual_key(vk, true, false, false, layout);
             match action {
                 Action::Char(c) => match self.options.mode {
-                    KeyMode::Unicode => type_unicode(c, hold),
-                    KeyMode::KeyCodes => type_key_code(c, hold),
+                    KeyMode::Unicode => Keystroke::unicode(c),
+                    KeyMode::KeyCodes => Keystroke::key_code(c, layout),
                 },
-                Action::Enter => press_virtual_key(VK_RETURN, self.options.shift_enter, false, false, hold),
-                Action::Tab => press_virtual_key(VK_TAB, false, false, false, hold),
-                Action::Backspace => press_virtual_key(VK_BACK, false, false, false, hold),
+                Action::Enter if self.options.shift_enter => shifted(VK_RETURN, layout),
+                Action::Enter => plain(VK_RETURN, layout),
+                Action::Tab => plain(VK_TAB, layout),
+                Action::Backspace => plain(VK_BACK, layout),
+                Action::Left => plain(VK_LEFT, layout),
+                Action::Right => plain(VK_RIGHT, layout),
+                Action::SelectToLineStart => shifted(VK_HOME, layout),
+                Action::SelectToLineEnd => shifted(VK_END, layout),
             }
         }
-    }
-
-    fn type_unicode(c: char, hold: Duration) -> Result<(), String> {
-        let mut buf = [0u16; 2];
-        let units = c.encode_utf16(&mut buf);
-        let downs: Vec<INPUT> = units.iter().map(|&u| input(0, u, KEYEVENTF_UNICODE)).collect();
-        let ups: Vec<INPUT> = units.iter().map(|&u| input(0, u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)).collect();
-        send(&downs)?;
-        sleep(hold);
-        send(&ups)
-    }
-
-    fn type_key_code(c: char, hold: Duration) -> Result<(), String> {
-        let layout = target_layout();
-        let mut buf = [0u16; 2];
-        let units = c.encode_utf16(&mut buf);
-        if units.len() != 1 {
-            return type_unicode(c, hold);
-        }
-        // SAFETY: VkKeyScanExW has no memory-safety preconditions.
-        let scan = unsafe { VkKeyScanExW(units[0], layout) };
-        if scan == -1 {
-            return type_unicode(c, hold); // not on this keyboard layout
-        }
-        let vk = (scan as u16) & 0xFF;
-        let modifiers = ((scan as u16) >> 8) & 0xFF;
-        if modifiers & !0b111 != 0 {
-            return type_unicode(c, hold); // needs exotic modifiers (Kana, …)
-        }
-        let mut shift = modifiers & 1 != 0;
-        let ctrl = modifiers & 2 != 0;
-        let alt = modifiers & 4 != 0;
-        // Caps Lock inverts Shift for letters.
-        // SAFETY: GetKeyState has no memory-safety preconditions.
-        let caps_lock = unsafe { GetKeyState(i32::from(VK_CAPITAL)) } & 1 != 0;
-        if caps_lock && (u16::from(b'A')..=u16::from(b'Z')).contains(&vk) {
-            shift = !shift;
-        }
-        press_virtual_key(vk, shift, ctrl, alt, hold)
-    }
-
-    fn press_virtual_key(vk: u16, shift: bool, ctrl: bool, alt: bool, hold: Duration) -> Result<(), String> {
-        let layout = target_layout();
-        let modifiers: Vec<u16> = [(ctrl, VK_CONTROL), (alt, VK_MENU), (shift, VK_SHIFT)]
-            .into_iter()
-            .filter_map(|(on, key)| on.then_some(key))
-            .collect();
-        for &m in &modifiers {
-            send(&[key_down(m, layout)])?;
-        }
-        if !modifiers.is_empty() {
-            sleep(MODIFIER_LEAD);
-        }
-        send(&[key_down(vk, layout)])?;
-        sleep(hold);
-        let result = send(&[key_up(vk, layout)]);
-        if !modifiers.is_empty() {
-            sleep(MODIFIER_LEAD);
-        }
-        for &m in modifiers.iter().rev() {
-            send(&[key_up(m, layout)])?;
-        }
-        result
     }
 
     /// Verifies what `SendInput` really produces, without disturbing any application:
@@ -207,26 +272,29 @@ mod windows {
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::System::Threading::GetCurrentThreadId;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            GetKeyState, VK_CAPITAL, VK_LSHIFT, VK_PACKET, VK_RSHIFT, VK_SHIFT,
+            GetKeyState, VK_CAPITAL, VK_END, VK_HOME, VK_LEFT, VK_LSHIFT, VK_PACKET, VK_RIGHT, VK_RSHIFT, VK_SHIFT,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG, PostThreadMessageW,
-            SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
+            CallNextHookEx, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, MSG,
+            PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT,
         };
 
         use super::{INPUT_MARKER, Keyboard};
         use crate::typing::keyboard::{KeyMode, KeyOptions};
         use crate::typing::planner::Action;
 
-        /// (message, virtual key, scan code / UTF-16 unit)
-        static EVENTS: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
+        /// (message, virtual key, scan code / UTF-16 unit, extended key)
+        type Event = (u32, u32, u32, bool);
+
+        static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
 
         unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             if code == HC_ACTION as i32 {
                 // SAFETY: for HC_ACTION, lparam points to a KBDLLHOOKSTRUCT.
                 let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
                 if info.dwExtraInfo == INPUT_MARKER && info.flags & LLKHF_INJECTED != 0 {
-                    EVENTS.lock().unwrap().push((wparam as u32, info.vkCode, info.scanCode));
+                    let extended = info.flags & LLKHF_EXTENDED != 0;
+                    EVENTS.lock().unwrap().push((wparam as u32, info.vkCode, info.scanCode, extended));
                     return 1; // swallow it: no application ever receives this keystroke
                 }
             }
@@ -234,7 +302,12 @@ mod windows {
             unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
         }
 
-        fn with_hook(send: impl FnOnce()) -> Vec<(u32, u32, u32)> {
+        /// Windows reports the generic Shift key as left Shift (VK_LSHIFT) to hooks.
+        fn is_shift(vk: u32) -> bool {
+            vk == u32::from(VK_SHIFT) || vk == u32::from(VK_LSHIFT) || vk == u32::from(VK_RSHIFT)
+        }
+
+        fn with_hook(send: impl FnOnce()) -> Vec<Event> {
             EVENTS.lock().unwrap().clear();
             let (tx, rx) = mpsc::channel();
             let thread = std::thread::spawn(move || {
@@ -272,7 +345,7 @@ mod windows {
                 }
             });
             println!("unicode events: {events:x?}");
-            let packet = |msg, unit: u32| (msg, u32::from(VK_PACKET), unit);
+            let packet = |msg, unit: u32| (msg, u32::from(VK_PACKET), unit, false);
             let (down, up) = (WM_KEYDOWN, WM_KEYUP);
             let mut expected = Vec::new();
             for unit in [0x61, 0x5A, 0x20AC, 0xD55C] {
@@ -290,9 +363,6 @@ mod windows {
                 }
             });
             println!("key-code events: {events:x?}");
-            // Windows reports the generic Shift key as left Shift (VK_LSHIFT) to hooks.
-            let is_shift =
-                |vk: u32| vk == u32::from(VK_SHIFT) || vk == u32::from(VK_LSHIFT) || vk == u32::from(VK_RSHIFT);
             let vk_z = u32::from(b'Z');
             let shift_down = events.iter().position(|e| e.0 == WM_KEYDOWN && is_shift(e.1));
             let z_down = events.iter().position(|e| e.0 == WM_KEYDOWN && e.1 == vk_z).expect("no Z key press");
@@ -311,6 +381,57 @@ mod windows {
             let after_z: Vec<_> = events[z_up + 1..].iter().filter(|e| !is_shift(e.1)).collect();
             assert!(after_z.len() >= 2, "'é' was not typed: {events:x?}");
             assert!(events.iter().all(|e| e.2 != 0), "missing scan codes: {events:x?}");
+
+            // Code editor mode's editing keys: arrows, and Shift around Home and End – all of
+            // them the extended keys, not the number pad's.
+            let events = with_hook(|| {
+                let mut kb = Keyboard::new(KeyOptions { mode: KeyMode::Unicode, shift_enter: false }).unwrap();
+                for action in [Action::Left, Action::Right, Action::SelectToLineStart, Action::SelectToLineEnd] {
+                    kb.perform(action, Duration::from_millis(5)).unwrap();
+                }
+            });
+            println!("editing events: {events:x?}");
+            let keys: Vec<(u32, u32)> =
+                events.iter().map(|e| (e.0, if is_shift(e.1) { u32::from(VK_SHIFT) } else { e.1 })).collect();
+            let key = |msg, vk: u16| (msg, u32::from(vk));
+            #[rustfmt::skip]
+            let expected = [
+                key(down, VK_LEFT), key(up, VK_LEFT),
+                key(down, VK_RIGHT), key(up, VK_RIGHT),
+                key(down, VK_SHIFT), key(down, VK_HOME), key(up, VK_HOME), key(up, VK_SHIFT),
+                key(down, VK_SHIFT), key(down, VK_END), key(up, VK_END), key(up, VK_SHIFT),
+            ];
+            assert_eq!(keys, expected, "{events:x?}");
+            assert!(events.iter().all(|e| is_shift(e.1) || e.3), "not sent as extended keys: {events:x?}");
+            assert!(events.iter().all(|e| e.2 != 0), "missing scan codes: {events:x?}");
+
+            // A burst: such keystrokes all in one go, in order. (Keys that would change little
+            // if they ever got past the hook.)
+            for mode in [KeyMode::Unicode, KeyMode::KeyCodes] {
+                let events = with_hook(|| {
+                    let mut kb = Keyboard::new(KeyOptions { mode, shift_enter: false }).unwrap();
+                    kb.burst(&[Action::Char('a'), Action::SelectToLineStart, Action::Right, Action::Left]).unwrap();
+                });
+                println!("{mode:?} burst events: {events:x?}");
+                let keys: Vec<(u32, u32)> =
+                    events.iter().map(|e| (e.0, if is_shift(e.1) { u32::from(VK_SHIFT) } else { e.1 })).collect();
+                let a = if mode == KeyMode::Unicode { u32::from(VK_PACKET) } else { u32::from(b'A') };
+                #[rustfmt::skip]
+                let expected = [
+                    (down, a), (up, a),
+                    key(down, VK_SHIFT), key(down, VK_HOME), key(up, VK_HOME), key(up, VK_SHIFT),
+                    key(down, VK_RIGHT), key(up, VK_RIGHT),
+                    key(down, VK_LEFT), key(up, VK_LEFT),
+                ];
+                // SAFETY: GetKeyState has no preconditions.
+                let caps_lock = unsafe { GetKeyState(i32::from(VK_CAPITAL)) } & 1 != 0;
+                if mode == KeyMode::Unicode || !caps_lock {
+                    assert_eq!(keys, expected, "{mode:?}: {events:x?}");
+                }
+                let extended = |vk: u32| [VK_HOME, VK_LEFT, VK_RIGHT].iter().any(|&k| u32::from(k) == vk);
+                assert!(events.iter().all(|e| e.3 == extended(e.1)), "extended key flags: {events:x?}");
+                assert!(events.iter().all(|e| e.2 != 0), "missing scan codes: {events:x?}");
+            }
         }
     }
 }
@@ -328,7 +449,7 @@ mod enigo_backend {
 
     use enigo::{Direction, Enigo, Key, Keyboard as _, Settings};
 
-    use super::{Action, KeyOptions, sleep};
+    use super::{Action, KeyOptions, MODIFIER_LEAD, sleep};
 
     pub struct Keyboard {
         enigo: Enigo,
@@ -354,14 +475,32 @@ mod enigo_backend {
         }
 
         pub fn perform(&mut self, action: Action, hold: Duration) -> Result<(), String> {
-            let result = match action {
+            self.press(action, hold, MODIFIER_LEAD).map_err(describe_failure)
+        }
+
+        /// Sends the keystrokes of `actions` straight after each other, without holding keys,
+        /// so that the target window applies them all before it redraws.
+        pub fn burst(&mut self, actions: &[Action]) -> Result<(), String> {
+            for &action in actions {
+                self.press(action, Duration::ZERO, Duration::ZERO).map_err(describe_failure)?;
+            }
+            Ok(())
+        }
+
+        /// Presses the key for `action` for `hold`, with modifiers `lead` before and after it.
+        fn press(&mut self, action: Action, hold: Duration, lead: Duration) -> enigo::InputResult<()> {
+            match action {
                 Action::Char(c) => self.type_char(c, hold),
-                Action::Enter if self.options.shift_enter => self.shift_click(Key::Return, hold),
+                Action::Enter if self.options.shift_enter => self.chord(&[Key::Shift], Key::Return, hold, lead),
                 Action::Enter => self.click(Key::Return, hold),
                 Action::Tab => self.click(Key::Tab, hold),
                 Action::Backspace => self.click(Key::Backspace, hold),
-            };
-            result.map_err(|e| format!("Could not send the keystroke: {e}"))
+                Action::Left => self.click(Key::LeftArrow, hold),
+                Action::Right => self.click(Key::RightArrow, hold),
+                // Home and End scroll the document on macOS; ⌘← and ⌘→ go to the line's ends.
+                Action::SelectToLineStart => self.chord(&[Key::Meta, Key::Shift], Key::LeftArrow, hold, lead),
+                Action::SelectToLineEnd => self.chord(&[Key::Meta, Key::Shift], Key::RightArrow, hold, lead),
+            }
         }
 
         fn type_char(&mut self, c: char, hold: Duration) -> enigo::InputResult<()> {
@@ -379,13 +518,23 @@ mod enigo_backend {
             self.enigo.key(key, Direction::Release)
         }
 
-        fn shift_click(&mut self, key: Key, hold: Duration) -> enigo::InputResult<()> {
-            self.enigo.key(Key::Shift, Direction::Press)?;
-            sleep(Duration::from_millis(18));
+        /// Presses `key` while holding `modifiers`, which go down `lead` before it and up `lead`
+        /// after it.
+        fn chord(&mut self, modifiers: &[Key], key: Key, hold: Duration, lead: Duration) -> enigo::InputResult<()> {
+            for &modifier in modifiers {
+                self.enigo.key(modifier, Direction::Press)?;
+            }
+            sleep(lead);
             let result = self.click(key, hold);
-            sleep(Duration::from_millis(18));
-            self.enigo.key(Key::Shift, Direction::Release)?;
+            sleep(lead);
+            for &modifier in modifiers.iter().rev() {
+                self.enigo.key(modifier, Direction::Release)?;
+            }
             result
         }
+    }
+
+    fn describe_failure(err: enigo::InputError) -> String {
+        format!("Could not send the keystroke: {err}")
     }
 }
