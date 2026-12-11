@@ -21,7 +21,7 @@ use crate::typing::engine::format_duration;
 use crate::typing::planner::{normalize, source_offset};
 use crate::typing::profile::{MAX_TYPO_RATE, MAX_WPM, MIN_WPM};
 use crate::typing::{
-    self, Engine, KeyMode, KeyOptions, PRESETS, PauseReason, Phase, PlanOptions, Rng, RunConfig, Status,
+    self, CodeEditor, Engine, KeyMode, KeyOptions, PRESETS, PauseReason, Phase, PlanOptions, Rng, RunConfig, Status,
     matching_preset,
 };
 use crate::widgets::{self, Button, ButtonKind, Icon, Tone};
@@ -215,7 +215,7 @@ impl AutoKeyApp {
     // -----------------------------------------------------------------------------------------
 
     fn plan_options(&self) -> PlanOptions {
-        PlanOptions { skip_indentation: self.settings.skip_indentation }
+        PlanOptions { code_editor: self.settings.code_editor }
     }
 
     fn show_notice(&mut self, text: impl Into<String>) {
@@ -682,7 +682,7 @@ impl AutoKeyApp {
     fn refresh_estimate(&mut self, ctx: &egui::Context) {
         let mut hasher = DefaultHasher::new();
         let p = &self.settings.profile;
-        (self.text_rev, p.humanize, p.correct_typos, self.settings.skip_indentation).hash(&mut hasher);
+        (self.text_rev, p.humanize, p.correct_typos, self.settings.code_editor).hash(&mut hasher);
         for v in [p.wpm, p.variation, p.typo_rate, p.pauses, p.rhythm] {
             v.to_bits().hash(&mut hasher);
         }
@@ -1571,11 +1571,34 @@ impl AutoKeyApp {
                 Some("For chat apps like Slack, Teams or Discord, where Enter sends the message"),
                 &mut self.settings.shift_enter_newlines,
             );
-            widgets::toggle_row(
+            ui.add_space(4.0);
+            ui.label("Code editors");
+            widgets::segmented(
                 ui,
-                "Skip indentation after line breaks",
-                Some("For code editors that indent new lines automatically"),
-                &mut self.settings.skip_indentation,
+                &mut self.settings.code_editor,
+                &[
+                    (CodeEditor::Off, None, "Off"),
+                    (CodeEditor::Exact, None, "Exact"),
+                    (CodeEditor::SkipIndentation, None, "Skip indent"),
+                ],
+            );
+            widgets::caption(
+                ui,
+                match self.settings.code_editor {
+                    CodeEditor::Off => {
+                        "Types the text as it is. Code editors may add indentation and closing brackets of their own."
+                    }
+                    CodeEditor::Exact => {
+                        "Code comes out exactly as written in editors such as VS Code and Sublime Text. Each new \
+                         line starts right at its own indentation, like the editor's auto-indent, and brackets \
+                         and tags the editor adds by itself are cleared in the same instant. Start at the \
+                         beginning of an empty line."
+                    }
+                    CodeEditor::SkipIndentation => {
+                        "Leaves out the indentation at the start of lines and lets the editor indent them, \
+                         for editors such as Vim."
+                    }
+                },
             );
             if cfg!(windows) {
                 ui.add_space(4.0);

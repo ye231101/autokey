@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 
 use super::keyboard::{KeyOptions, Keyboard};
-use super::planner::{Action, Plan};
+use super::planner::Plan;
 use crate::platform;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -277,8 +277,13 @@ impl<'a> Worker<'a> {
         let started = Instant::now();
         let mut planned = 0.0f64;
         let mut typos_fixed = 0;
-        let mut previous = None;
-        for step in &plan.steps {
+        let mut next = 0;
+        while next < plan.steps.len() {
+            // A step, and the steps chained to it: one burst that goes out at once.
+            let chained = plan.steps[next + 1..].iter().take_while(|s| s.chained).count();
+            let burst = &plan.steps[next..=next + chained];
+            next += burst.len();
+            let step = &burst[0];
             if let Flow::Stop = self.wait(Duration::from_secs_f32(step.delay)) {
                 return self.stopped(plan, started);
             }
@@ -293,16 +298,19 @@ impl<'a> Worker<'a> {
                 }
             }
             self.refresh_target();
-            if let Err(err) = keyboard.perform(step.action, Duration::from_secs_f32(step.hold)) {
+            let sent = if burst.len() == 1 {
+                keyboard.perform(step.action, Duration::from_secs_f32(step.hold))
+            } else {
+                keyboard.burst(&burst.iter().map(|s| s.action).collect::<Vec<_>>())
+            };
+            if let Err(err) = sent {
                 return self.finish(Phase::Failed, err);
             }
-            if step.action == Action::Backspace && previous != Some(Action::Backspace) {
-                typos_fixed += 1;
-            }
-            previous = Some(step.action);
-            planned += f64::from(step.delay + step.hold);
+            typos_fixed += burst.iter().filter(|s| s.fixes_typo).count();
+            planned += burst.iter().map(|s| f64::from(s.delay + s.hold)).sum::<f64>();
+            let progress = burst[burst.len() - 1].progress;
             self.shared.update(|s| {
-                s.done = step.progress as usize;
+                s.done = progress as usize;
                 s.remaining = Duration::from_secs_f64((plan.total_secs - planned).max(0.0));
                 s.typos_fixed = typos_fixed;
             });
