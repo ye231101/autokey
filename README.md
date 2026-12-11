@@ -32,9 +32,11 @@
   app already uses a default key, AutoKey picks a free one and tells you.
 - **Appearance settings** – theme (System, Light, Dark), accent colour (12 presets or any
   custom colour) and font size (11–24 pt), all in the Settings window.
-- **Practical options** – Shift+Enter line breaks for chat apps, skip auto-indentation for
-  code editors, Unicode or real key codes (for remote desktops, VMs and games on Windows),
-  drag & drop text files, paste from the clipboard, any language and emoji.
+- **Code editors** – code comes out exactly as written, although editors indent lines and close
+  brackets by themselves ([details below](#typing-into-code-editors)).
+- **Practical options** – Shift+Enter line breaks for chat apps, Unicode or real key codes (for
+  remote desktops, VMs and games on Windows), drag & drop text files, paste from the clipboard,
+  any language and emoji.
 - **Hide from screen sharing** – an option in Settings, or a hotkey you pick for it, keeps AutoKey
   out of screenshots, screen recordings, screen sharing and remote access apps, while it stays
   visible on your own screen.
@@ -99,6 +101,31 @@ Before typing, AutoKey turns the text into a timed sequence of key presses
 With *Fix typos* on, the final text is always exactly your text; the test suite checks this
 for hundreds of random typing sessions.
 
+## Typing into code editors
+
+Code editors change what you type: they indent new lines, add closing brackets, quotes and
+tags, and show suggestions that Enter would accept. Choose how AutoKey deals with that under
+**Settings → Typing → Code editors**:
+
+- **Exact** – the code comes out exactly as written, in VS Code, Sublime Text and other code
+  editors, and it looks like ordinary typing: each new line starts right at its own
+  indentation, the way the editor's auto-indent would put it, and then its content is typed.
+  Start at the beginning of an empty line.
+
+  How: together with every Enter, AutoKey deletes what the editor added after the cursor, closes
+  its suggestions and replaces the indentation the editor put on the new line with the line's
+  own. Editors re-indent a line that starts with a closing bracket or closing tag the moment it
+  is typed, so that key brings the line's own indentation back with it. `</` gets its `/`
+  after a space that is deleted again, so the editor does not complete the tag. These editing
+  keys go out in one burst with the key they belong to (a single `SendInput` call on Windows).
+  The editor applies a burst before it redraws, so none of it shows on screen, and pausing or
+  stopping never leaves the editor halfway through. The test suite types code in models of
+  Sublime Text and VS Code that do all of this, and checks that between bursts the text up to
+  the cursor is always exactly the code typed so far
+  ([`src/typing/editor_model.rs`](src/typing/editor_model.rs)).
+- **Skip indent** – leaves out the indentation at the start of lines and lets the editor indent
+  them, for editors such as Vim.
+
 ## Build from source
 
 AutoKey is written in **Rust** with **egui/eframe**: a native, GPU-rendered UI compiled into
@@ -146,6 +173,7 @@ src/
     profile.rs       typing settings and presets
     engine.rs        background typing thread: countdown, pause, focus guard
     keyboard.rs      keystroke output (SendInput, Quartz)
+    editor_model.rs  (tests) text fields and code editors that indent and close brackets
 assets/              icon (PNG, ICO, ICNS)
 packaging/           Windows manifest, macOS Info.plist
 scripts/             build scripts

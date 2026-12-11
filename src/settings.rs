@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hotkeys::Shortcut;
 use crate::platform;
-use crate::typing::{KeyMode, TypingProfile};
+use crate::typing::{CodeEditor, KeyMode, TypingProfile};
 
 pub const MIN_FONT_SIZE: f32 = 11.0;
 pub const MAX_FONT_SIZE: f32 = 24.0;
@@ -46,7 +46,7 @@ pub struct Settings {
     pub status_panel_pos: Option<[f32; 2]>,
     pub pause_on_focus_change: bool,
     pub shift_enter_newlines: bool,
-    pub skip_indentation: bool,
+    pub code_editor: CodeEditor,
     pub key_mode: KeyMode,
 
     // Hotkeys
@@ -79,7 +79,7 @@ impl Default for Settings {
             status_panel_pos: None,
             pause_on_focus_change: true,
             shift_enter_newlines: false,
-            skip_indentation: false,
+            code_editor: CodeEditor::Off,
             key_mode: KeyMode::Unicode,
             hotkeys_enabled: true,
             start_hotkey: Shortcut::default_start(),
@@ -103,11 +103,27 @@ impl Settings {
     pub fn load() -> Self {
         let mut settings = Self::path()
             .and_then(|path| std::fs::read_to_string(path).ok())
-            // Editors such as Notepad may add a byte-order mark, which JSON does not allow.
-            .and_then(|json| serde_json::from_str::<Self>(json.trim_start_matches('\u{feff}')).ok())
+            .and_then(|json| Self::from_json(&json))
             .unwrap_or_default();
         settings.sanitize();
         settings
+    }
+
+    fn from_json(json: &str) -> Option<Self> {
+        // Editors such as Notepad may add a byte-order mark, which JSON does not allow.
+        let json = json.trim_start_matches('\u{feff}');
+        let mut settings: Self = serde_json::from_str(json).ok()?;
+        // Older versions had a "Skip indentation after line breaks" switch for code editors.
+        // Exact code editor mode is what it was meant for.
+        #[derive(Deserialize)]
+        struct Old {
+            #[serde(default)]
+            skip_indentation: bool,
+        }
+        if serde_json::from_str::<Old>(json).is_ok_and(|old| old.skip_indentation) {
+            settings.code_editor = CodeEditor::Exact;
+        }
+        Some(settings)
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -183,6 +199,18 @@ mod tests {
         assert_eq!(back.accent, DEFAULT_ACCENT);
         assert!(!back.hide_from_capture);
         assert_eq!(back.hide_hotkey, None);
+    }
+
+    #[test]
+    fn the_old_skip_indentation_switch_turns_on_exact_code_editor_mode() {
+        let old = Settings::from_json(r#"{ "skip_indentation": true, "font_size": 16.0 }"#).unwrap();
+        assert_eq!(old.code_editor, CodeEditor::Exact);
+        assert_eq!(old.font_size, 16.0);
+        let off = Settings::from_json(r#"{ "skip_indentation": false }"#).unwrap();
+        assert_eq!(off.code_editor, CodeEditor::Off);
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("skip_indentation"), "{json}");
+        assert_eq!(Settings::from_json(&json).unwrap(), old);
     }
 
     #[test]

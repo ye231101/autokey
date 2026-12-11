@@ -15,6 +15,13 @@
 //!   doubling a letter, holding Shift too long. Typists often notice a mistake a
 //!   few keystrokes later, then stop, press Backspace and retype.
 //! * **Key holds** – each key is held down for a realistic, varying time.
+//!
+//! For code editors the plan can also undo what the editor adds by itself – indentation,
+//! closing brackets, quotes and tags – so the code comes out exactly as written
+//! (see [`CodeEditor::Exact`]). Those editing keys go out in bursts together with a key
+//! that is typed anyway (see [`Step::chained`]), so all a viewer sees is the typing.
+
+use serde::{Deserialize, Serialize};
 
 use super::layout::{self, key_pos};
 use super::profile::{MAX_WPM, MIN_WPM, TypingProfile};
@@ -29,6 +36,14 @@ pub enum Action {
     Enter,
     Tab,
     Backspace,
+    /// The arrow keys: move the cursor one character.
+    Left,
+    Right,
+    /// Shift+Home (⌘⇧← on macOS): select to the start of the line. Code editors stop after the
+    /// indentation first; pressing it again selects up to the very start.
+    SelectToLineStart,
+    /// Shift+End (⌘⇧→ on macOS): select to the end of the line.
+    SelectToLineEnd,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -40,6 +55,12 @@ pub struct Step {
     pub action: Action,
     /// How many characters of the source text are correctly typed after this step.
     pub progress: u32,
+    /// This key starts correcting a typo (the first Backspace of the correction).
+    pub fixes_typo: bool,
+    /// Sent in the same instant as the step before it, as one burst of keys (without delay or
+    /// hold). The window applies a whole burst before it redraws, so only its outcome shows:
+    /// code editor mode's editing keys stay invisible this way.
+    pub chained: bool,
 }
 
 pub struct Plan {
@@ -64,8 +85,21 @@ impl Plan {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlanOptions {
-    /// Skip spaces and tabs at the start of lines (for editors that auto-indent).
-    pub skip_indentation: bool,
+    pub code_editor: CodeEditor,
+}
+
+/// How to type into code editors, which indent new lines and close brackets by themselves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CodeEditor {
+    /// Type every character as written.
+    #[default]
+    Off,
+    /// Also undo what the editor adds by itself – indentation, closing brackets, quotes and
+    /// tags, comment prefixes – so the code comes out exactly as written. How: see
+    /// `Planner::exact_line_break`, `Planner::exact_reindent` and `Planner::exact_closing_tag`.
+    Exact,
+    /// Leave out the spaces and tabs at the start of lines and let the editor indent them.
+    SkipIndentation,
 }
 
 /// Normalises line endings and drops control characters that cannot be typed.
@@ -117,8 +151,8 @@ pub fn source_offset(text: &str, count: usize) -> usize {
 /// Builds a keystroke plan for `text`.
 pub fn build_plan(text: &str, profile: &TypingProfile, options: PlanOptions, rng: &mut Rng) -> Plan {
     let chars = normalize(text);
-    let mut planner = Planner::new(&chars, profile, rng);
-    planner.run(options);
+    let mut planner = Planner::new(&chars, profile, options, rng);
+    planner.run();
     planner.finish()
 }
 
@@ -142,6 +176,10 @@ fn is_closer(c: char) -> bool {
     matches!(c, ')' | ']' | '}' | '"' | '\'' | '”' | '’' | '»' | '）' | '」' | '』')
 }
 
+fn is_closing_bracket(c: char) -> bool {
+    matches!(c, ')' | ']' | '}')
+}
+
 struct Draft {
     action: Action,
     /// Press-to-press motor interval (scaled during calibration).
@@ -152,11 +190,14 @@ struct Draft {
     progress: u32,
     /// Ordinary typing keystroke whose motor time is calibrated to the target speed.
     scalable: bool,
+    fixes_typo: bool,
+    chained: bool,
 }
 
 struct Planner<'a> {
     text: &'a [char],
     profile: &'a TypingProfile,
+    options: PlanOptions,
     rng: &'a mut Rng,
     drafts: Vec<Draft>,
     /// Seconds per keystroke at the requested speed.
@@ -177,15 +218,19 @@ struct Planner<'a> {
     keystrokes: u32,
     pending_pause: f64,
     typos: usize,
+    /// Characters typed on the current line after the indentation that code editor mode typed
+    /// with the line break (typos included).
+    typed_on_line: usize,
 }
 
 impl<'a> Planner<'a> {
-    fn new(text: &'a [char], profile: &'a TypingProfile, rng: &'a mut Rng) -> Self {
+    fn new(text: &'a [char], profile: &'a TypingProfile, options: PlanOptions, rng: &'a mut Rng) -> Self {
         let wpm = f64::from(profile.wpm.clamp(MIN_WPM, MAX_WPM));
         let sigma = 0.08 + 0.4 * f64::from(profile.variation.clamp(0.0, 1.0));
         Self {
             text,
             profile,
+            options,
             rng,
             drafts: Vec::with_capacity(text.len() + text.len() / 8),
             base: 12.0 / wpm, // 60 s / (wpm × 5 keystrokes per word)
@@ -200,6 +245,7 @@ impl<'a> Planner<'a> {
             keystrokes: 0,
             pending_pause: 0.0,
             typos: 0,
+            typed_on_line: 0,
         }
     }
 
@@ -207,16 +253,39 @@ impl<'a> Planner<'a> {
         self.profile.humanize
     }
 
-    fn run(&mut self, options: PlanOptions) {
+    fn run(&mut self) {
         let mut i = 0;
-        let mut at_line_start = true;
+        // Nothing but spaces and tabs typed on the current line yet.
+        let mut blank_line = true;
+        // The current line was started by code editor mode's line break, not by the user.
+        let mut own_line = false;
         while i < self.text.len() {
             let c = self.text[i];
-            if options.skip_indentation && at_line_start && (c == ' ' || c == '\t') {
-                i += 1;
-                continue;
+            match self.options.code_editor {
+                CodeEditor::SkipIndentation if blank_line && (c == ' ' || c == '\t') => {
+                    i += 1;
+                    continue;
+                }
+                CodeEditor::Exact if c == '\n' => {
+                    i = self.exact_line_break(i, blank_line);
+                    (blank_line, own_line) = (true, true);
+                    continue;
+                }
+                CodeEditor::Exact if own_line && self.reindents_line(i, blank_line) => {
+                    self.exact_reindent(i);
+                    blank_line = false;
+                    i += 1;
+                    continue;
+                }
+                CodeEditor::Exact if c == '<' && self.text.get(i + 1) == Some(&'/') => {
+                    self.exact_closing_tag(i);
+                    blank_line = false;
+                    i += 2;
+                    continue;
+                }
+                _ => {}
             }
-            at_line_start = c == '\n';
+            blank_line = c == '\n' || (blank_line && (c == ' ' || c == '\t'));
             if self.humanize()
                 && self.profile.typo_rate > 0.0
                 && let Some(next) = self.maybe_typo(i)
@@ -230,14 +299,144 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Code editor mode: the line break at `i`, together with the next line's indentation. It
+    /// all goes out as one burst with the Enter key, so the new line simply appears at its own
+    /// indentation, the way editors indent new lines, and only the line's content is typed:
+    ///
+    /// 1. Before Enter, whatever the editor put after the cursor – the closing brackets, quotes
+    ///    and tags it added – is deleted, and an open list of suggestions is closed, so that
+    ///    Enter does not pick a suggestion instead of breaking the line.
+    /// 2. After Enter, what the editor put on the new line – its indentation, a comment's ` * ` –
+    ///    is replaced by the line's own indentation.
+    ///
+    /// Returns where the content of the new line starts in the text.
+    fn exact_line_break(&mut self, i: usize, blank_line: bool) -> usize {
+        let start = i + 1; // where the new line starts in the text
+        let content = start + self.text[start..].iter().take_while(|&&c| c == ' ' || c == '\t').count();
+        // A space closes suggestions. Then select from just before it to the end of the line and
+        // type a space over all of that, which a plain Backspace deletes again: deleting a
+        // selection instead would make VS Code suggest words again.
+        let before: &[Action] = if blank_line {
+            &[]
+        } else {
+            &[Action::Char(' '), Action::Left, Action::SelectToLineEnd, Action::Char(' '), Action::Backspace]
+        };
+        // A placeholder after what the editor put on the new line: the first Shift+Home then
+        // stops at the indentation, the second selects up to the start of the line.
+        let mut after = vec![Action::Char(';'), Action::SelectToLineStart, Action::SelectToLineStart];
+        if start == content {
+            after.push(Action::Backspace);
+        } else {
+            // Another placeholder replaces the selection, and the indentation goes in front of
+            // it, so the line is never blank while it is typed: Tab on a blank line jumps to an
+            // indentation of the editor's choosing.
+            after.extend([Action::Char(';'), Action::Left]);
+            after.extend(self.text[start..content].iter().map(|&c| action_for(c)));
+            after.extend([Action::Right, Action::Backspace]);
+        }
+        let pause = self.context_pause(i);
+        self.key_in_burst(before, '\n', &after, pause, content as u32);
+        self.typed_on_line = 0;
+        content
+    }
+
+    /// Code editor mode: whether typing the character at `i` makes editors re-indent its line –
+    /// a closing bracket first on the line, or the `>` that ends a closing tag first on the line.
+    fn reindents_line(&self, i: usize, blank_line: bool) -> bool {
+        match self.text[i] {
+            c if blank_line => is_closing_bracket(c),
+            '>' => {
+                let before = &self.text[self.line_bounds(i).1..i];
+                before.starts_with(&['<', '/']) && !before.contains(&'>')
+            }
+            _ => false,
+        }
+    }
+
+    /// Where the line holding `i` starts in the text, and where its content starts after the
+    /// indentation.
+    fn line_bounds(&self, i: usize) -> (usize, usize) {
+        let start = self.text[..i].iter().rposition(|&c| c == '\n').map_or(0, |n| n + 1);
+        (start, start + self.text[start..i].iter().take_while(|&&c| c == ' ' || c == '\t').count())
+    }
+
+    /// Code editor mode: types the character at `i`, which makes editors re-indent its line, and
+    /// in the same burst puts the line's own indentation back in front of the line's content:
+    /// back to where the content starts, select what the editor put before it, type the
+    /// indentation over that, and forward again.
+    fn exact_reindent(&mut self, i: usize) {
+        let (start, content) = self.line_bounds(i);
+        // What is really on the line: typos that stay can make it longer or shorter than the text.
+        let back = self.typed_on_line + 1;
+        let mut after = vec![Action::Left; back];
+        after.push(Action::SelectToLineStart);
+        if start == content {
+            // Nothing to type: replace the selection (if any) with a placeholder and delete that,
+            // because Backspace with nothing selected would join the line with the one above.
+            after.extend([Action::Char(';'), Action::Backspace]);
+        } else {
+            after.extend(self.text[start..content].iter().map(|&c| action_for(c)));
+        }
+        after.extend(std::iter::repeat_n(Action::Right, back));
+        let pause = self.context_pause(i);
+        self.key_in_burst(&[], self.text[i], &after, pause, i as u32 + 1);
+    }
+
+    /// Code editor mode: types `</`. Editors complete the closing tag the moment `/` follows `<`
+    /// (VS Code even after a lone `/` inside an element, a moment later). So the `/` goes in
+    /// after a space, which the same burst deletes again – a change that also cancels what VS
+    /// Code would add later.
+    fn exact_closing_tag(&mut self, i: usize) {
+        let pause = self.context_pause(i);
+        self.key('<', pause, i as u32 + 1);
+        let pause = self.context_pause(i + 1);
+        let after = [Action::Left, Action::Backspace, Action::Right];
+        self.key_in_burst(&[Action::Char(' ')], '/', &after, pause, i as u32 + 2);
+    }
+
     /// Records one typing keystroke.
     fn key(&mut self, c: char, pause: f64, progress: u32) {
         let motor = self.motor_interval(c);
         let hold = self.hold_time();
         let pause = pause + std::mem::take(&mut self.pending_pause);
-        self.drafts.push(Draft { action: action_for(c), motor, pause, hold, progress, scalable: true });
+        self.drafts.push(Draft {
+            action: action_for(c),
+            motor,
+            pause,
+            hold,
+            progress,
+            scalable: true,
+            fixes_typo: false,
+            chained: false,
+        });
         self.prev = Some(c);
         self.keystrokes += 1;
+        self.typed_on_line += 1;
+    }
+
+    /// Records the typing keystroke `c` together with editing keys of code editor mode, `before`
+    /// and `after` it, as one burst at the moment the typist presses `c` (see [`Step::chained`]).
+    /// The editor applies the whole burst before it redraws, so only `c` seems to be typed.
+    fn key_in_burst(&mut self, before: &[Action], c: char, after: &[Action], pause: f64, progress: u32) {
+        let motor = self.motor_interval(c);
+        let pause = pause + std::mem::take(&mut self.pending_pause);
+        let actions = before.iter().copied().chain([action_for(c)]).chain(after.iter().copied());
+        for (k, action) in actions.enumerate() {
+            let first = k == 0;
+            self.drafts.push(Draft {
+                action,
+                motor: if first { motor } else { 0.0 },
+                pause: if first { pause } else { 0.0 },
+                hold: 0.0,
+                progress,
+                scalable: first,
+                fixes_typo: false,
+                chained: !first,
+            });
+        }
+        self.prev = Some(c);
+        self.keystrokes += 1;
+        self.typed_on_line += 1;
     }
 
     /// Time from the previous key press to pressing `c`, before pauses.
@@ -411,8 +610,15 @@ impl<'a> Planner<'a> {
             return skip_to;
         }
 
-        // The typist often notices the mistake only a few keystrokes later.
-        let available = self.text[skip_to..].iter().take(3).take_while(|c| !matches!(c, '\n' | '\t')).count();
+        // The typist often notices the mistake only a few keystrokes later. In code editor mode
+        // only letters and digits: a bracket, quote or tag typed and deleted again could leave
+        // behind what the editor added for it.
+        let exact = self.options.code_editor == CodeEditor::Exact;
+        let available = self.text[skip_to..]
+            .iter()
+            .take(3)
+            .take_while(|&&c| if exact { c.is_alphanumeric() } else { !matches!(c, '\n' | '\t') })
+            .count();
         let min_extra = usize::from(typed.is_empty()); // a skipped letter shows only once something follows
         let extra = self.rng.weighted(&[(0usize, 0.45), (1, 0.3), (2, 0.15), (3, 0.1)]).max(min_extra).min(available);
         for k in 0..extra {
@@ -438,9 +644,19 @@ impl<'a> Planner<'a> {
             let motor = self.rng.lognormal(interval, 0.15);
             let hold = self.rng.lognormal(interval * 0.55, 0.2).clamp(0.02, 0.12);
             let pause = if k == 0 { reaction } else { 0.0 };
-            self.drafts.push(Draft { action: Action::Backspace, motor, pause, hold, progress, scalable: false });
+            self.drafts.push(Draft {
+                action: Action::Backspace,
+                motor,
+                pause,
+                hold,
+                progress,
+                scalable: false,
+                fixes_typo: k == 0,
+                chained: false,
+            });
             self.keystrokes += 1;
         }
+        self.typed_on_line = self.typed_on_line.saturating_sub(count);
         // A short moment to re-orient before typing again.
         self.pending_pause += self.rng.lognormal(0.15, 0.35).clamp(0.05, 0.6) * self.pace;
     }
@@ -460,10 +676,17 @@ impl<'a> Planner<'a> {
         let mut total = 0.0;
         for (k, d) in self.drafts.iter().enumerate() {
             let motor = if d.scalable { d.motor * scale } else { d.motor };
-            let delay = if k == 0 { 0.0 } else { (motor + d.pause - prev_hold).max(MIN_GAP) };
+            let delay = if k == 0 || d.chained { 0.0 } else { (motor + d.pause - prev_hold).max(MIN_GAP) };
             total += delay + d.hold;
             prev_hold = d.hold;
-            steps.push(Step { delay: delay as f32, hold: d.hold as f32, action: d.action, progress: d.progress });
+            steps.push(Step {
+                delay: delay as f32,
+                hold: d.hold as f32,
+                action: d.action,
+                progress: d.progress,
+                fixes_typo: d.fixes_typo,
+                chained: d.chained,
+            });
         }
         Plan { steps, total_secs: total, chars: self.text.len(), typos: self.typos }
     }
@@ -472,21 +695,11 @@ impl<'a> Planner<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::typing::editor_model::{Behavior, replay as replay_in};
 
-    /// Replays a plan on a virtual text editor.
+    /// Replays a plan in a plain text field.
     fn replay(plan: &Plan) -> String {
-        let mut out = String::new();
-        for step in &plan.steps {
-            match step.action {
-                Action::Char(c) => out.push(c),
-                Action::Enter => out.push('\n'),
-                Action::Tab => out.push('\t'),
-                Action::Backspace => {
-                    out.pop();
-                }
-            }
-        }
-        out
+        replay_in(plan, Behavior::TEXT_FIELD)
     }
 
     const SAMPLE: &str = "The quick brown fox jumps over the lazy dog. Typing like a human means\n\
@@ -542,23 +755,40 @@ mod tests {
 
     #[test]
     fn progress_is_monotonic_and_complete() {
-        for seed in 0..50 {
-            let plan = build_plan(SAMPLE, &heavy_profile(), PlanOptions::default(), &mut Rng::seeded(seed));
-            let mut last = 0;
-            for step in &plan.steps {
-                assert!(step.progress >= last, "seed {seed}");
-                last = step.progress;
+        let code = "fn main() {\n\tlet v = vec![\n\t\t1,\n\t];\n    println!(\"<b>{v:?}</b>\");\n}\n";
+        for code_editor in [CodeEditor::Off, CodeEditor::Exact, CodeEditor::SkipIndentation] {
+            for text in [SAMPLE, code] {
+                for seed in 0..50 {
+                    let options = PlanOptions { code_editor };
+                    let plan = build_plan(text, &heavy_profile(), options, &mut Rng::seeded(seed));
+                    let mut last = 0;
+                    for step in &plan.steps {
+                        assert!(step.progress >= last, "{code_editor:?}, seed {seed}");
+                        last = step.progress;
+                    }
+                    assert_eq!(last as usize, plan.chars, "{code_editor:?}, seed {seed}");
+                }
             }
-            assert_eq!(last as usize, plan.chars);
         }
     }
 
     #[test]
     fn skip_indentation_removes_leading_whitespace() {
         let text = "fn main() {\n    let x = 1;\n\tprintln!(\"{x}\");\n}";
-        let plan =
-            build_plan(text, &TypingProfile::default(), PlanOptions { skip_indentation: true }, &mut Rng::seeded(9));
+        let options = PlanOptions { code_editor: CodeEditor::SkipIndentation };
+        let plan = build_plan(text, &TypingProfile::default(), options, &mut Rng::seeded(9));
         assert_eq!(replay(&plan), "fn main() {\nlet x = 1;\nprintln!(\"{x}\");\n}");
+    }
+
+    #[test]
+    fn only_the_first_backspace_of_a_correction_counts_as_a_fixed_typo() {
+        let options = PlanOptions { code_editor: CodeEditor::Exact };
+        for seed in 0..20 {
+            let plan = build_plan(SAMPLE, &heavy_profile(), options, &mut Rng::seeded(seed));
+            let fixed = plan.steps.iter().filter(|s| s.fixes_typo).count();
+            assert_eq!(fixed, plan.typos, "seed {seed}");
+            assert!(plan.steps.iter().filter(|s| s.fixes_typo).all(|s| s.action == Action::Backspace));
+        }
     }
 
     #[test]
@@ -619,6 +849,10 @@ New line here.";
                 Action::Enter => "⏎".to_owned(),
                 Action::Tab => "⇥".to_owned(),
                 Action::Backspace => "⌫".to_owned(),
+                Action::Left => "←".to_owned(),
+                Action::Right => "→".to_owned(),
+                Action::SelectToLineStart => "⇧Home".to_owned(),
+                Action::SelectToLineEnd => "⇧End".to_owned(),
             };
             println!("{t:7.3}s  {key:2}  wait {:4.0} ms  hold {:3.0} ms", step.delay * 1000.0, step.hold * 1000.0);
             t += f64::from(step.hold);
