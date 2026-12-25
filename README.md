@@ -34,9 +34,9 @@
   custom colour) and font size (11–24 pt), all in the Settings window.
 - **Code editors** – code comes out exactly as written, although editors indent lines and close
   brackets by themselves ([details below](#typing-into-code-editors)).
-- **Practical options** – Shift+Enter line breaks for chat apps, Unicode or real key codes (for
-  remote desktops, VMs and games on Windows), drag & drop text files, paste from the clipboard,
-  any language and emoji.
+- **Practical options** – line breaks with Enter, Shift+Enter (chat apps), Alt+Enter or Ctrl+Enter
+  (spreadsheet cells) or any other combination, Unicode or real key codes (for remote desktops, VMs
+  and games on Windows), drag & drop text files, paste from the clipboard, any language and emoji.
 - **Hide from screen sharing** – an option in Settings, or a hotkey you pick for it, keeps AutoKey
   out of screenshots, screen recordings, screen sharing and remote access apps, while it stays
   visible on your own screen.

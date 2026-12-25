@@ -21,13 +21,27 @@ pub enum KeyMode {
     KeyCodes,
 }
 
+/// The keys pressed for a line break: Enter, with these modifiers held down. Chat apps send the
+/// message on a plain Enter and start a new line on Shift+Enter; spreadsheets start a new line
+/// inside a cell on Alt+Enter (Excel) or Ctrl+Enter (Google Sheets, LibreOffice Calc).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LineBreak {
+    /// Ctrl (Control on macOS).
+    pub ctrl: bool,
+    /// Alt (Option on macOS).
+    pub alt: bool,
+    pub shift: bool,
+    /// Command. Only on macOS: Windows keeps the combinations with its Windows key for itself.
+    pub meta: bool,
+}
+
 /// Options that apply while executing a plan.
 #[derive(Clone, Copy, Debug)]
 pub struct KeyOptions {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub mode: KeyMode,
-    /// Press Shift+Enter for line breaks (chat apps send the message on plain Enter).
-    pub shift_enter: bool,
+    pub line_break: LineBreak,
 }
 
 /// Small pause between a modifier and the key it modifies, like a real finger.
@@ -59,7 +73,7 @@ mod windows {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
-    use super::{Action, KeyMode, KeyOptions, MODIFIER_LEAD, sleep};
+    use super::{Action, KeyMode, KeyOptions, LineBreak, MODIFIER_LEAD, sleep};
 
     /// Marks AutoKey's synthetic input (`dwExtraInfo`), so tools and tests can recognise it.
     pub const INPUT_MARKER: usize = 0x4155_544F; // "AUTO"
@@ -245,8 +259,11 @@ mod windows {
                     KeyMode::Unicode => Keystroke::unicode(c),
                     KeyMode::KeyCodes => Keystroke::key_code(c, layout),
                 },
-                Action::Enter if self.options.shift_enter => shifted(VK_RETURN, layout),
-                Action::Enter => plain(VK_RETURN, layout),
+                Action::Enter => {
+                    // The Windows key is never held (see `LineBreak::meta`).
+                    let LineBreak { ctrl, alt, shift, .. } = self.options.line_break;
+                    Keystroke::virtual_key(VK_RETURN, shift, ctrl, alt, layout)
+                }
                 Action::Tab => plain(VK_TAB, layout),
                 Action::Backspace => plain(VK_BACK, layout),
                 Action::Left => plain(VK_LEFT, layout),
@@ -280,7 +297,7 @@ mod windows {
         };
 
         use super::{INPUT_MARKER, Keyboard};
-        use crate::typing::keyboard::{KeyMode, KeyOptions};
+        use crate::typing::keyboard::{KeyMode, KeyOptions, LineBreak};
         use crate::typing::planner::Action;
 
         /// (message, virtual key, scan code / UTF-16 unit, extended key)
@@ -339,7 +356,8 @@ mod windows {
         fn injected_keystrokes_are_well_formed() {
             // Unicode mode: every character becomes VK_PACKET events carrying its UTF-16 units.
             let events = with_hook(|| {
-                let mut kb = Keyboard::new(KeyOptions { mode: KeyMode::Unicode, shift_enter: false }).unwrap();
+                let options = KeyOptions { mode: KeyMode::Unicode, line_break: LineBreak::default() };
+                let mut kb = Keyboard::new(options).unwrap();
                 for c in "aZ€한🎉".chars() {
                     kb.perform(Action::Char(c), Duration::from_millis(5)).unwrap();
                 }
@@ -357,7 +375,8 @@ mod windows {
 
             // Key-code mode: real virtual keys, with Shift held around capitals and symbols.
             let events = with_hook(|| {
-                let mut kb = Keyboard::new(KeyOptions { mode: KeyMode::KeyCodes, shift_enter: false }).unwrap();
+                let options = KeyOptions { mode: KeyMode::KeyCodes, line_break: LineBreak::default() };
+                let mut kb = Keyboard::new(options).unwrap();
                 for c in ['Z', 'é'] {
                     kb.perform(Action::Char(c), Duration::from_millis(5)).unwrap();
                 }
@@ -385,7 +404,8 @@ mod windows {
             // Code editor mode's editing keys: arrows, and Shift around Home and End – all of
             // them the extended keys, not the number pad's.
             let events = with_hook(|| {
-                let mut kb = Keyboard::new(KeyOptions { mode: KeyMode::Unicode, shift_enter: false }).unwrap();
+                let options = KeyOptions { mode: KeyMode::Unicode, line_break: LineBreak::default() };
+                let mut kb = Keyboard::new(options).unwrap();
                 for action in [Action::Left, Action::Right, Action::SelectToLineStart, Action::SelectToLineEnd] {
                     kb.perform(action, Duration::from_millis(5)).unwrap();
                 }
@@ -409,7 +429,7 @@ mod windows {
             // if they ever got past the hook.)
             for mode in [KeyMode::Unicode, KeyMode::KeyCodes] {
                 let events = with_hook(|| {
-                    let mut kb = Keyboard::new(KeyOptions { mode, shift_enter: false }).unwrap();
+                    let mut kb = Keyboard::new(KeyOptions { mode, line_break: LineBreak::default() }).unwrap();
                     kb.burst(&[Action::Char('a'), Action::SelectToLineStart, Action::Right, Action::Left]).unwrap();
                 });
                 println!("{mode:?} burst events: {events:x?}");
@@ -434,6 +454,62 @@ mod windows {
             }
         }
     }
+
+    /// The input events of keystrokes, built but never sent.
+    #[cfg(test)]
+    mod tests {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, KEYEVENTF_KEYUP, VK_CONTROL, VK_MENU, VK_RETURN, VK_SHIFT, VK_TAB,
+        };
+
+        use super::{Keyboard, Layout};
+        use crate::typing::keyboard::{KeyMode, KeyOptions, LineBreak};
+        use crate::typing::planner::Action;
+
+        const DOWN: bool = false;
+        const UP: bool = true;
+
+        /// The virtual key of every event of `action`'s keystroke, and whether it is a release.
+        fn keys(line_break: LineBreak, mode: KeyMode, action: Action) -> Vec<(u16, bool)> {
+            let keyboard = Keyboard::new(KeyOptions { mode, line_break }).unwrap();
+            let events = keyboard.keystroke(action, &mut Layout(None)).events();
+            events
+                .map(|event: INPUT| {
+                    // SAFETY: keyboard events are written through the `ki` member of the union.
+                    let ki = unsafe { event.Anonymous.ki };
+                    (ki.wVk, ki.dwFlags & KEYEVENTF_KEYUP != 0)
+                })
+                .collect()
+        }
+
+        #[test]
+        fn line_breaks_hold_the_chosen_modifiers_around_enter() {
+            let none = LineBreak::default();
+            let enter = [(VK_RETURN, DOWN), (VK_RETURN, UP)];
+            for mode in [KeyMode::Unicode, KeyMode::KeyCodes] {
+                assert_eq!(keys(none, mode, Action::Enter), enter);
+                for (line_break, modifier) in [
+                    (LineBreak { shift: true, ..none }, VK_SHIFT),
+                    (LineBreak { ctrl: true, ..none }, VK_CONTROL),
+                    (LineBreak { alt: true, ..none }, VK_MENU),
+                ] {
+                    let expected = [(modifier, DOWN), enter[0], enter[1], (modifier, UP)];
+                    assert_eq!(keys(line_break, mode, Action::Enter), expected, "{line_break:?}");
+                }
+                // Several modifiers go down in a fixed order and come up in reverse; the Windows
+                // key is never pressed.
+                let all = LineBreak { ctrl: true, alt: true, shift: true, meta: true };
+                #[rustfmt::skip]
+                let expected = [
+                    (VK_CONTROL, DOWN), (VK_MENU, DOWN), (VK_SHIFT, DOWN), enter[0],
+                    enter[1], (VK_SHIFT, UP), (VK_MENU, UP), (VK_CONTROL, UP),
+                ];
+                assert_eq!(keys(all, mode, Action::Enter), expected);
+                // Only Enter gets the modifiers.
+                assert_eq!(keys(all, mode, Action::Tab), [(VK_TAB, DOWN), (VK_TAB, UP)]);
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -449,7 +525,7 @@ mod enigo_backend {
 
     use enigo::{Direction, Enigo, Key, Keyboard as _, Settings};
 
-    use super::{Action, KeyOptions, MODIFIER_LEAD, sleep};
+    use super::{Action, KeyOptions, LineBreak, MODIFIER_LEAD, sleep};
 
     pub struct Keyboard {
         enigo: Enigo,
@@ -491,8 +567,19 @@ mod enigo_backend {
         fn press(&mut self, action: Action, hold: Duration, lead: Duration) -> enigo::InputResult<()> {
             match action {
                 Action::Char(c) => self.type_char(c, hold),
-                Action::Enter if self.options.shift_enter => self.chord(&[Key::Shift], Key::Return, hold, lead),
-                Action::Enter => self.click(Key::Return, hold),
+                Action::Enter => {
+                    let LineBreak { ctrl, alt, shift, meta } = self.options.line_break;
+                    let modifiers: Vec<Key> =
+                        [(ctrl, Key::Control), (alt, Key::Option), (shift, Key::Shift), (meta, Key::Meta)]
+                            .into_iter()
+                            .filter_map(|(held, key)| held.then_some(key))
+                            .collect();
+                    if modifiers.is_empty() {
+                        self.click(Key::Return, hold)
+                    } else {
+                        self.chord(&modifiers, Key::Return, hold, lead)
+                    }
+                }
                 Action::Tab => self.click(Key::Tab, hold),
                 Action::Backspace => self.click(Key::Backspace, hold),
                 Action::Left => self.click(Key::LeftArrow, hold),

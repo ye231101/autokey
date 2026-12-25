@@ -11,7 +11,7 @@ pub mod profile;
 pub mod rng;
 
 pub use engine::{Engine, PauseReason, Phase, RunConfig, Status};
-pub use keyboard::{KeyMode, KeyOptions};
+pub use keyboard::{KeyMode, KeyOptions, LineBreak};
 pub use planner::{CodeEditor, PlanOptions, build_plan};
 pub use profile::{PRESETS, TypingProfile, matching_preset};
 pub use rng::Rng;
