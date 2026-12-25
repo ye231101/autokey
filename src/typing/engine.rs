@@ -494,7 +494,7 @@ mod windows_end_to_end {
     };
 
     use super::{Engine, Phase, RunConfig};
-    use crate::typing::keyboard::{KeyMode, KeyOptions};
+    use crate::typing::keyboard::{KeyMode, KeyOptions, LineBreak};
     use crate::typing::planner::{PlanOptions, build_plan};
     use crate::typing::profile::TypingProfile;
     use crate::typing::rng::Rng;
@@ -576,7 +576,7 @@ mod windows_end_to_end {
                 plan,
                 RunConfig {
                     start_delay: Duration::from_millis(200),
-                    keys: KeyOptions { mode, shift_enter: false },
+                    keys: KeyOptions { mode, line_break: LineBreak::default() },
                     guard_focus: true,
                 },
             );

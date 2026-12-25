@@ -5,11 +5,12 @@
 
 use std::path::PathBuf;
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use crate::hotkeys::Shortcut;
 use crate::platform;
-use crate::typing::{CodeEditor, KeyMode, TypingProfile};
+use crate::typing::{CodeEditor, KeyMode, LineBreak, TypingProfile};
 
 pub const MIN_FONT_SIZE: f32 = 11.0;
 pub const MAX_FONT_SIZE: f32 = 24.0;
@@ -45,7 +46,8 @@ pub struct Settings {
     /// Where the user last left the status panel (top-left corner, in points).
     pub status_panel_pos: Option<[f32; 2]>,
     pub pause_on_focus_change: bool,
-    pub shift_enter_newlines: bool,
+    /// The modifiers held down with Enter for line breaks, e.g. Shift for chat apps.
+    pub line_break: LineBreak,
     pub code_editor: CodeEditor,
     pub key_mode: KeyMode,
 
@@ -78,7 +80,7 @@ impl Default for Settings {
             show_status_panel: true,
             status_panel_pos: None,
             pause_on_focus_change: true,
-            shift_enter_newlines: false,
+            line_break: LineBreak::default(),
             code_editor: CodeEditor::Off,
             key_mode: KeyMode::Unicode,
             hotkeys_enabled: true,
@@ -114,14 +116,23 @@ impl Settings {
         let json = json.trim_start_matches('\u{feff}');
         let mut settings: Self = serde_json::from_str(json).ok()?;
         // Older versions had a "Skip indentation after line breaks" switch for code editors.
-        // Exact code editor mode is what it was meant for.
+        // Exact code editor mode is what it was meant for. They also had a "Use Shift+Enter for
+        // new lines" switch, which the line break keys replaced.
         #[derive(Deserialize)]
         struct Old {
             #[serde(default)]
             skip_indentation: bool,
+            #[serde(default)]
+            shift_enter_newlines: bool,
+            line_break: Option<IgnoredAny>,
         }
-        if serde_json::from_str::<Old>(json).is_ok_and(|old| old.skip_indentation) {
-            settings.code_editor = CodeEditor::Exact;
+        if let Ok(old) = serde_json::from_str::<Old>(json) {
+            if old.skip_indentation {
+                settings.code_editor = CodeEditor::Exact;
+            }
+            if old.shift_enter_newlines && old.line_break.is_none() {
+                settings.line_break = LineBreak { shift: true, ..LineBreak::default() };
+            }
         }
         Some(settings)
     }
@@ -156,6 +167,10 @@ impl Settings {
         if self.status_panel_pos.is_some_and(|[x, y]| !x.is_finite() || !y.is_finite()) {
             self.status_panel_pos = None;
         }
+        // Only macOS offers Command for line breaks (see `LineBreak::meta`).
+        if !cfg!(target_os = "macos") {
+            self.line_break.meta = false;
+        }
         if self.start_hotkey == self.stop_hotkey {
             self.stop_hotkey = Shortcut::default_stop();
             if self.start_hotkey == self.stop_hotkey {
@@ -184,7 +199,9 @@ mod tests {
     #[test]
     fn settings_round_trip_through_json() {
         let hide_hotkey = Some(Shortcut { ctrl: true, key: HotkeyKey::F12, ..Shortcut::default_start() });
-        let mut settings = Settings { theme: ThemeMode::Dark, font_size: 18.0, hide_hotkey, ..Settings::default() };
+        let line_break = LineBreak { ctrl: true, shift: true, ..LineBreak::default() };
+        let mut settings =
+            Settings { theme: ThemeMode::Dark, font_size: 18.0, hide_hotkey, line_break, ..Settings::default() };
         settings.profile.wpm = 77.0;
         let json = serde_json::to_string(&settings).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
@@ -199,6 +216,7 @@ mod tests {
         assert_eq!(back.accent, DEFAULT_ACCENT);
         assert!(!back.hide_from_capture);
         assert_eq!(back.hide_hotkey, None);
+        assert_eq!(back.line_break, LineBreak::default());
     }
 
     #[test]
@@ -211,6 +229,30 @@ mod tests {
         let json = serde_json::to_string(&old).unwrap();
         assert!(!json.contains("skip_indentation"), "{json}");
         assert_eq!(Settings::from_json(&json).unwrap(), old);
+    }
+
+    #[test]
+    fn the_old_shift_enter_switch_holds_shift_for_line_breaks() {
+        let shift = LineBreak { shift: true, ..LineBreak::default() };
+        let old = Settings::from_json(r#"{ "shift_enter_newlines": true, "font_size": 16.0 }"#).unwrap();
+        assert_eq!(old.line_break, shift);
+        assert_eq!(old.font_size, 16.0);
+        let off = Settings::from_json(r#"{ "shift_enter_newlines": false }"#).unwrap();
+        assert_eq!(off.line_break, LineBreak::default());
+        let json = serde_json::to_string(&old).unwrap();
+        assert!(!json.contains("shift_enter_newlines"), "{json}");
+        assert_eq!(Settings::from_json(&json).unwrap(), old);
+        // Line break keys saved by a newer version win over the old switch.
+        let both = Settings::from_json(r#"{ "shift_enter_newlines": true, "line_break": { "alt": true } }"#).unwrap();
+        assert_eq!(both.line_break, LineBreak { alt: true, ..LineBreak::default() });
+    }
+
+    #[test]
+    fn only_macos_holds_command_for_line_breaks() {
+        let line_break = LineBreak { shift: true, meta: true, ..LineBreak::default() };
+        let mut settings = Settings { line_break, ..Settings::default() };
+        settings.sanitize();
+        assert_eq!(settings.line_break, LineBreak { meta: cfg!(target_os = "macos"), ..line_break });
     }
 
     #[test]

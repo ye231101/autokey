@@ -21,8 +21,8 @@ use crate::typing::engine::format_duration;
 use crate::typing::planner::{normalize, source_offset};
 use crate::typing::profile::{MAX_TYPO_RATE, MAX_WPM, MIN_WPM};
 use crate::typing::{
-    self, CodeEditor, Engine, KeyMode, KeyOptions, PRESETS, PauseReason, Phase, PlanOptions, Rng, RunConfig, Status,
-    matching_preset,
+    self, CodeEditor, Engine, KeyMode, KeyOptions, LineBreak, PRESETS, PauseReason, Phase, PlanOptions, Rng, RunConfig,
+    Status, matching_preset,
 };
 use crate::widgets::{self, Button, ButtonKind, Icon, Tone};
 
@@ -251,7 +251,7 @@ impl AutoKeyApp {
         };
         let config = RunConfig {
             start_delay: Duration::from_secs_f32(start_delay),
-            keys: KeyOptions { mode: self.settings.key_mode, shift_enter: self.settings.shift_enter_newlines },
+            keys: KeyOptions { mode: self.settings.key_mode, line_break: self.settings.line_break },
             guard_focus: self.settings.pause_on_focus_change,
         };
         if trigger == Trigger::Button && self.settings.hide_while_typing {
@@ -1565,12 +1565,10 @@ impl AutoKeyApp {
                     &mut self.settings.pause_on_focus_change,
                 );
             }
-            widgets::toggle_row(
-                ui,
-                "Use Shift+Enter for new lines",
-                Some("For chat apps like Slack, Teams or Discord, where Enter sends the message"),
-                &mut self.settings.shift_enter_newlines,
-            );
+            ui.add_space(4.0);
+            ui.label("Line breaks");
+            line_break_editor(ui, &mut self.settings.line_break);
+            widgets::caption(ui, LINE_BREAK_HINT);
             ui.add_space(4.0);
             ui.label("Code editors");
             widgets::segmented(
@@ -2013,6 +2011,16 @@ const HIDE_FROM_CAPTURE_HINT: &str =
 const HIDE_FROM_CAPTURE_HINT: &str =
     "Keeps AutoKey out of screenshots and recordings, but many apps ignore this since macOS 15.4";
 
+/// Which keys apps want for a line break (see `line_break_editor`).
+#[cfg(windows)]
+const LINE_BREAK_HINT: &str = "Enter alone suits most apps. Chat apps like Slack, Teams or Discord send the message \
+     on Enter and need Shift+Enter. In spreadsheet cells, Excel needs Alt+Enter, and Google Sheets and LibreOffice \
+     Calc need Ctrl+Enter.";
+#[cfg(target_os = "macos")]
+const LINE_BREAK_HINT: &str = "Return alone suits most apps. Chat apps like Slack, Teams or Discord send the message \
+     on Return and need Shift+Return. In spreadsheet cells, Excel needs Control+Option+Return, and Google Sheets and \
+     LibreOffice Calc need Command+Return.";
+
 /// Whether child windows open hidden until they are hidden from screen capture (see
 /// `AutoKeyApp::capture_safe`). Only on Windows: on macOS, showing a window later would make
 /// it the key window, which the status panel must never be.
@@ -2087,6 +2095,20 @@ fn modifier_chips(ui: &mut egui::Ui, shortcut: &mut Shortcut) {
     widgets::chip(ui, &mut shortcut.shift, "Shift");
     widgets::chip(ui, &mut shortcut.meta, META_LABEL);
     ui.label("+");
+}
+
+/// Editor for the keys of a line break: toggles for the modifiers held down with Enter.
+fn line_break_editor(ui: &mut egui::Ui, line_break: &mut LineBreak) {
+    ui.horizontal_wrapped(|ui| {
+        widgets::chip(ui, &mut line_break.ctrl, CTRL_LABEL);
+        widgets::chip(ui, &mut line_break.alt, ALT_LABEL);
+        widgets::chip(ui, &mut line_break.shift, "Shift");
+        if cfg!(target_os = "macos") {
+            widgets::chip(ui, &mut line_break.meta, META_LABEL);
+        }
+        ui.label("+");
+        ui.label(if cfg!(target_os = "macos") { "Return" } else { "Enter" });
+    });
 }
 
 /// The global hotkeys to register: none while they are off, and none that clash.
